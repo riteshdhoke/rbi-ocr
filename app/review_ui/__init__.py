@@ -3,11 +3,8 @@
 Two static pages and the assets they share, under :data:`STATIC_DIR`:
 
 ``test_page.html``
-    The independent HTML test page (WS-I item 1).  Upload a document to
-    ``POST /v1/documents``, then read the returned envelope as something other
-    than a wall of JSON: bounce banner, per-page quality, extracted fields with
-    their provenance, and — when the browser still holds the uploaded image —
-    the evidence boxes drawn over the page.
+    Upload a document to ``POST /v1/documents`` and display the status and
+    requested field values.
 
 ``review.html``
     The keyboard-first review fragment (P1-1): one flagged field at a time,
@@ -28,13 +25,11 @@ showing an empty result.
 This module does NOT handle:
   * mounting, routing or serving — importing FastAPI here would make a
     static-asset lookup depend on the web framework; WS-F owns ``app/api``;
-  * templating.  The pages are static; the envelope is fetched at runtime;
+  * templating. The pages are static and load their data at runtime;
   * writing corrections back.  The published API contract has no review
     endpoint, so the review page **exports a decisions JSON file** and does not
     invent a route to POST it to;
-  * rasterising PDFs.  A browser cannot without a library, and no library may
-    be fetched, so PDF uploads render their envelope with the page-image panel
-    disabled and a message saying why;
+  * rasterising PDFs;
   * authentication of any kind.  These pages assume they are reached through
     whatever the deployment puts in front of the API.
 """

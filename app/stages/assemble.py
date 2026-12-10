@@ -85,7 +85,7 @@ from app.contracts.ocr import (
     RawField,
     TextSpan,
 )
-from app.field_selection import EXTRACTION_REVISION
+from app.field_selection import EXTRACTION_REVISION, matches_field
 from app.settings import Settings, get_settings
 from app.stages.s5_discover import add_discovered, discover_fields
 from app.stages.s5_slm import RejectedField, SLMPageResult, apply_grounding_gate
@@ -474,6 +474,11 @@ def assemble_envelope(
                 fields,
                 requested_fields=requested_fields,
             )
+        if requested_fields:
+            fields = {
+                name: candidate for name, candidate in fields.items()
+                if any(matches_field(name, wanted) for wanted in requested_fields)
+            }
         if translator is not None:
             fields = dict(translator(fields))
 

@@ -799,6 +799,17 @@ def _probe_crop(
 # --------------------------------------------------------------------------- #
 
 
+def normalise_ocr_illumination(page: PageImage) -> PageImage:
+    """Reduce broad shadows for recognition without moving the source pixels."""
+    import cv2
+
+    gray = cv2.cvtColor(page, cv2.COLOR_BGR2GRAY)
+    sigma = max(5.0, max(gray.shape) / 68.0)
+    background = cv2.GaussianBlur(gray, (0, 0), sigma)
+    normalised = cv2.divide(gray, np.maximum(background, 1), scale=245)
+    return cv2.cvtColor(normalised, cv2.COLOR_GRAY2BGR)
+
+
 def run_tier1(
     page: PageImage | None,
     *,

@@ -45,7 +45,7 @@ def _tokens(name: str) -> set[str]:
 
 
 # Version stored with results so a changed extractor does not serve stale values.
-EXTRACTION_REVISION = "open-fields-bank-logo-v2"
+EXTRACTION_REVISION = "requested-fields-only-v4"
 
 # Semantic aliases identify a concept, not a list of allowed output fields.
 # Unknown/custom labels continue through the normal label-word matcher.
@@ -77,7 +77,7 @@ _ALIASES = {
         "designation_of_sender",
         "sender_title",
     ),
-    "mobile": ("mobile", "mobile_number"),
+    "mobile": ("mobile", "mobile_number", "mobile_no", "phone_number", "phone_no"),
     "email": ("email", "email_id", "email_address", "e_mail", "e_mail_id"),
     "postal_address": (
         "address",
@@ -94,7 +94,7 @@ _ALIASES = {
         "content",
         "message",
     ),
-    "account_number": ("account_number", "account_no", "a_c_number"),
+    "account_number": ("account_number", "account_no", "a_c_number", "a_c_no"),
     "transaction_reference": ("transaction_reference", "utr_rrn", "utr", "rrn"),
 }
 

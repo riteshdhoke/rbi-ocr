@@ -69,7 +69,7 @@ def discover_fields(
         for span in (field.evidence.spans or (field.evidence.span,))
     }
     for page in sorted(pages, key=lambda p: p.page_no):
-        for name, candidate in discover_letter_fields(page).items():
+        for name, candidate in discover_letter_fields(page, requested_fields=requested_fields).items():
             add_discovered(fields, name, candidate)
         lines = page.lines
         for position, line in enumerate(lines):
@@ -112,7 +112,9 @@ def discover_fields(
                 if not any(unicodedata.category(c).startswith("L") for c in label):
                     continue
                 name = field_name(label)
-                if not name:
+                if not name or (requested_fields and not any(
+                    matches_field(name, wanted) for wanted in requested_fields
+                )):
                     continue
                 end = (
                     matches[number + 1].start()

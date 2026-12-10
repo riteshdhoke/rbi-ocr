@@ -151,13 +151,6 @@
           "title": "Missing Fields",
           "type": "array"
         },
-        "other_fields": {
-          "additionalProperties": {
-            "$ref": "#/$defs/Field"
-          },
-          "title": "Other Fields",
-          "type": "object"
-        },
         "page_count": {
           "minimum": 0,
           "title": "Page Count",

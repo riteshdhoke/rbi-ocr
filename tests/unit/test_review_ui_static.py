@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import re
 from html.parser import HTMLParser
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -212,7 +213,9 @@ def test_every_url_attribute_is_a_local_relative_path(
                     f"{name}: <{tag} {attribute}={value!r}> is not a local path"
                 )
                 assert ".." not in value, f"{name}: <{tag} {attribute}={value!r}>"
-                assert static_path(value).is_file(), f"{name} references {value}"
+                assert static_path(urlsplit(value).path).is_file(), (
+                    f"{name} references {value}"
+                )
 
 
 def test_no_subresource_integrity_or_crossorigin(pages: dict[str, _Page]) -> None:
@@ -281,7 +284,7 @@ def test_both_pages_share_the_same_two_assets(
 ) -> None:
     page = pages[name]
     sources = {
-        attrs.get("src") or attrs.get("href")
+        urlsplit(attrs.get("src") or attrs.get("href") or "").path
         for tag, attrs in page.elements
         if tag in ("script", "link")
     }
@@ -310,36 +313,17 @@ def test_pages_only_link_to_pages_that_exist(
         assert static_path(target).is_file(), f"{name} opens missing {target}"
 
 
-def test_test_page_has_the_controls_the_brief_asks_for(
-    pages: dict[str, _Page]
+def test_upload_page_has_requested_fields_and_a_json_result(
+    pages: dict[str, _Page],
 ) -> None:
     page = pages[TEST_PAGE_FILENAME]
-    for identifier in (
-        "api-base",      # configurable API base URL
-        "file-input",    # upload a document
-        "upload-btn",
-        "requested-fields",
-        "other-fields",
-        "missing-fields",
-        "banner",        # bounce banner
-        "overview",
-        "pages",         # per-page quality
-        "fields",        # extracted fields table
-        "lines",         # OCR text
-        "page-canvas",   # evidence bbox over the page image
-        "show-boxes",
-        "raw",
-        "review-btn",    # hand-off to the review page
-    ):
-        assert identifier in page.ids, identifier
-
-
-def test_test_page_offers_an_offline_route(pages: dict[str, _Page]) -> None:
-    """It must be usable with no API running: paste or load an envelope."""
-    page = pages[TEST_PAGE_FILENAME]
-    assert "paste-json" in page.ids
-    assert "json-input" in page.ids
-    assert "image-input" in page.ids
+    assert {
+        "api-base", "upload-form", "file-input", "upload-btn",
+        "requested-fields", "synthetic-input", "doc-status", "raw",
+    } <= page.ids
+    assert not page.ids.intersection({
+        "overview", "pages", "page-canvas", "other-fields", "job-id", "review-btn",
+    })
 
 
 def test_review_page_is_keyboard_first(pages: dict[str, _Page]) -> None:

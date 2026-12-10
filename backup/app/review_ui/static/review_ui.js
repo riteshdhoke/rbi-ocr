@@ -172,15 +172,36 @@
   // so the server sees an explicit statement rather than a missing field —
   // omitting it entirely is what made every upload through this page fail
   // under the default profile with a residency violation.
-  function postDocument(base, file, fieldName, synthetic, requestedFields) {
+  function submitRequestedDocument(base, options) {
     var form = new FormData();
-    form.append(fieldName || "file", file, file.name);
-    form.append("synthetic", synthetic ? "true" : "false");
-    form.append("requested_fields", requestedFields || "");
+    form.append("file", options.file, options.file.name);
+    form.append("synthetic", options.synthetic ? "true" : "false");
+    form.append("requested_fields", options.requestedFields);
     return global.fetch(apiUrl(base, "/v1/documents"), {
       method: "POST",
       body: form
-    }).then(readResponse);
+    }).then(readResponse).then(function (payload) {
+      if (!payload || !payload.result || payload.fields) { return payload; }
+      var result = payload.result;
+      var groups = (result.document || {}).extracted_fields || {};
+      var requested = result.requested_fields || [];
+      var reserved = new Set(requested);
+      var fields = Object.fromEntries(requested.flatMap(function (name) {
+        var suffix = 2;
+        return (groups[name] || []).filter(function (match) {
+          return typeof match.value === "string";
+        }).sort(function (a, b) {
+          return (a.evidence?.page_no ?? 0) - (b.evidence?.page_no ?? 0) ||
+            (a.evidence?.span?.line_index ?? 0) - (b.evidence?.span?.line_index ?? 0) ||
+            (a.evidence?.span?.start ?? 0) - (b.evidence?.span?.start ?? 0);
+        }).map(function (match, index) {
+          if (!index) { return [name, match.value]; }
+          while (reserved.has(name + "_" + suffix)) { suffix++; }
+          return [name + "_" + suffix++, match.value];
+        });
+      }));
+      return { status: payload.status, fields: fields };
+    });
   }
 
   function fetchJob(base, jobId) {
@@ -755,7 +776,7 @@
     normaliseBase: normaliseBase,
     apiUrl: apiUrl,
     describeError: describeError,
-    postDocument: postDocument,
+    submitRequestedDocument: submitRequestedDocument,
     fetchJob: fetchJob,
     fetchHealth: fetchHealth,
     unwrapEnvelope: unwrapEnvelope,

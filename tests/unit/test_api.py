@@ -22,13 +22,14 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 
 from app.api.app import create_app
 from app.api.logging_filter import PIIRedactionFilter, install_redaction, redact
 from app.contracts.errors import ResidencyViolation
-from app.stages.s7_categorise import CategoriserNotProduction
 from app.settings import ProviderProfile, Settings
-from app.storage.models import JobStatus
+from app.stages.s7_categorise import CategoriserNotProduction
+from app.storage.models import Job, JobStatus
 from app.storage.repository import JobStore
 
 _CONTRACT_DIR = Path(__file__).resolve().parents[1] / "contract"
@@ -86,8 +87,17 @@ def upload(
     return client.post(
         "/v1/documents",
         files={"file": (path.name, path.read_bytes(), "image/jpeg")},
-        data={"synthetic": str(synthetic).lower(), **form},
+        data={"synthetic": str(synthetic).lower(), "requested_fields": "complainant name", **form},
     )
+
+
+def stored_job(store: JobStore, path: Path = CLEAN_DOC) -> Job:
+    from app.stages.s1_ingest import idempotency_key
+
+    with store.sessions() as session:
+        return session.scalars(
+            select(Job).where(Job.document_id == idempotency_key(path.read_bytes()))
+        ).one()
 
 
 # --------------------------------------------------------------------------- #
@@ -96,51 +106,37 @@ def upload(
 
 
 class TestUpload:
-    def test_returns_the_envelope(self, client: TestClient) -> None:
+    def test_returns_only_status_and_native_values(self, client: TestClient) -> None:
         response = upload(client)
         assert response.status_code == 200
-        body = response.json()
-        assert body["is_new"] is True
-        assert body["result"]["schema_version"] == "1.0.0"
-        assert body["result"]["is_final"] is True
-        assert body["result"]["document"] is not None
-
-    def test_the_document_id_is_the_sha256_of_the_upload(
-        self, client: TestClient
-    ) -> None:
-        from app.stages.s1_ingest import idempotency_key
-
-        body = upload(client).json()
-        assert body["document_id"] == idempotency_key(CLEAN_DOC.read_bytes())
+        assert response.json() == {
+            "status": "completed",
+            "fields": {"complainant_name": "4. Name of bank"},
+        }
 
     def test_the_job_reaches_completed(
         self, client: TestClient, store: JobStore
     ) -> None:
-        body = upload(client).json()
-        assert store.get_job(body["job_id"]).status == JobStatus.COMPLETED.value
+        assert upload(client).status_code == 200
+        assert stored_job(store).status == JobStatus.COMPLETED.value
 
     def test_every_published_version_is_stored(
         self, client: TestClient, store: JobStore
     ) -> None:
-        body = upload(client).json()
-        versions = [r.result_version for r in store.results_for(body["job_id"])]
-        assert versions == sorted(versions)
-        assert versions[0] == 1
+        assert upload(client).status_code == 200
+        versions = [r.result_version for r in store.results_for(stored_job(store).id)]
+        assert versions == list(range(1, len(versions) + 1))
+        assert versions
 
-    def test_a_bounced_document_is_a_200_with_a_reason(
-        self, client: TestClient
-    ) -> None:
-        """The envelope is the product; a bounce is an outcome, not an error."""
-        body = upload(client, BOUNCE_DOC).json()
-        assert body["result"]["bounce_decision"]["decision"] == "bounce"
-        assert body["result"]["bounce_decision"]["reason"]
-        assert body["result"]["document"] is None
-
-    def test_a_bounced_document_marks_the_job_bounced(
+    def test_a_bounced_document_returns_empty_fields(
         self, client: TestClient, store: JobStore
     ) -> None:
-        body = upload(client, BOUNCE_DOC).json()
-        assert store.get_job(body["job_id"]).status == JobStatus.BOUNCED.value
+        response = upload(client, BOUNCE_DOC)
+        assert response.status_code == 200
+        assert response.json() == {"status": "bounced", "fields": {}}
+        job = stored_job(store, BOUNCE_DOC)
+        assert job.status == JobStatus.BOUNCED.value
+        assert store.latest_envelope(job.id).bounce_decision.reason
 
     def test_an_unreadable_pdf_bounces_rather_than_500s(
         self, client: TestClient
@@ -148,10 +144,10 @@ class TestUpload:
         response = client.post(
             "/v1/documents",
             files={"file": ("t.pdf", TRUNCATED_PDF.read_bytes(), "application/pdf")},
-            data={"synthetic": "true"},
+            data={"synthetic": "true", "requested_fields": "complainant name"},
         )
         assert response.status_code == 200
-        assert response.json()["result"]["bounce_decision"]["reason"] == "MALFORMED_PDF"
+        assert response.json() == {"status": "bounced", "fields": {}}
 
     def test_an_upload_over_the_cap_is_refused(
         self, api_settings: Settings, store: JobStore, provider: MockProvider
@@ -166,30 +162,23 @@ class TestUpload:
     def test_the_sender_and_subject_are_recorded(
         self, client: TestClient, store: JobStore
     ) -> None:
-        body = upload(
+        assert upload(
             client, sender="complainant@example.in", subject="Re: Debit CMS/2026/1"
-        ).json()
-        job = store.get_job(body["job_id"])
+        ).status_code == 200
+        job = stored_job(store)
         assert job.sender == "complainant@example.in"
         assert job.normalized_subject == "debit cms/2026/1"
 
 
 class TestIdempotency:
-    def test_the_same_bytes_return_the_same_job(self, client: TestClient) -> None:
-        first = upload(client).json()
-        second = upload(client).json()
-        assert second["is_new"] is False
-        assert second["job_id"] == first["job_id"]
-
-    def test_a_resubmission_returns_the_stored_envelope(
-        self, client: TestClient
+    def test_a_resubmission_reuses_the_stored_result(
+        self, client: TestClient, store: JobStore
     ) -> None:
         first = upload(client).json()
-        second = upload(client).json()
-        assert (
-            second["result"]["result_version"] == first["result"]["result_version"]
-        )
-        assert second["result"]["document_id"] == first["result"]["document_id"]
+        job = stored_job(store)
+        assert upload(client).json() == first
+        cached = stored_job(store)
+        assert (cached.id, cached.latest_result_version) == (job.id, job.latest_result_version)
 
     def test_a_resubmission_runs_nothing(
         self, client: TestClient, provider: MockProvider
@@ -199,15 +188,15 @@ class TestIdempotency:
         upload(client)
         assert len(provider.calls) == calls
 
-    def test_a_soft_duplicate_is_reported_not_refused(
-        self, client: TestClient
+    def test_a_soft_duplicate_is_recorded(
+        self, client: TestClient, store: JobStore
     ) -> None:
         form = {"sender": "a@b.in", "subject": "Unauthorised debit"}
-        first = upload(client, CLEAN_DOC, **form).json()
-        second = upload(client, OTHER_DOC, **form).json()
-        assert second["is_new"] is True
-        assert second["soft_duplicate_of"] == first["job_id"]
-        assert second["soft_duplicate_reason"] == "same_sender_subject_day"
+        assert upload(client, CLEAN_DOC, **form).status_code == 200
+        assert upload(client, OTHER_DOC, **form).status_code == 200
+        second = stored_job(store, OTHER_DOC)
+        assert second.soft_duplicate_of == stored_job(store).id
+        assert second.soft_duplicate_reason == "same_sender_subject_day"
 
 
 # --------------------------------------------------------------------------- #
@@ -217,9 +206,10 @@ class TestIdempotency:
 
 class TestJobEndpoint:
     def test_returns_the_job_and_its_latest_envelope(
-        self, client: TestClient
+        self, client: TestClient, store: JobStore
     ) -> None:
-        job_id = upload(client).json()["job_id"]
+        assert upload(client).status_code == 200
+        job_id = stored_job(store).id
         response = client.get(f"/v1/jobs/{job_id}")
         assert response.status_code == 200
         body = response.json()
@@ -227,8 +217,9 @@ class TestJobEndpoint:
         assert body["is_final"] is True
         assert body["result"]["result_version"] == body["result_version"]
 
-    def test_lists_every_published_version(self, client: TestClient) -> None:
-        job_id = upload(client).json()["job_id"]
+    def test_lists_every_published_version(self, client: TestClient, store: JobStore) -> None:
+        assert upload(client).status_code == 200
+        job_id = stored_job(store).id
         versions = client.get(f"/v1/jobs/{job_id}").json()["versions"]
         assert versions == list(range(1, len(versions) + 1))
 
@@ -539,10 +530,10 @@ class TestStats:
         assert sum(payload["documents"].values()) >= 1
 
     def test_the_document_id_never_appears_anywhere_in_the_payload(
-        self, client: TestClient
+        self, client: TestClient, store: JobStore
     ) -> None:
-        response = upload(client)
-        document_id = response.json()["document_id"]  # type: ignore[attr-defined]
+        assert upload(client).status_code == 200
+        document_id = stored_job(store).document_id
 
         assert document_id not in client.get("/v1/stats").text
 
@@ -556,7 +547,9 @@ class TestStats:
         genuine 404s and the headline error rate read as 0.64 on an idle
         service.
         """
-        client.get("/ui/test_page.html")
+        page = client.get("/ui/test_page.html")
+        assert page.headers["cache-control"] == "no-cache"
+        assert "fields-only-response" in page.text
         client.get("/definitely-not-a-route")
 
         routes = {
@@ -568,57 +561,85 @@ class TestStats:
 
 
 class TestRequestedFields:
-    def test_groups_requested_missing_and_extra_fields(self, client: TestClient) -> None:
-        response = upload(client, requested_fields='complainant name, missing custom field')
+    def test_returns_repeated_copy_to_values_in_document_order(
+        self, client: TestClient, provider: MockProvider
+    ) -> None:
+        for index, (text, confidence) in enumerate(
+            [("Copy to: Regional Office", 0.81), ("Copy to: Head Office", 0.99)]
+        ):
+            provider.lines.append(
+                provider.lines[0].model_copy(update={
+                    "text": text,
+                    "line_index": len(provider.lines),
+                    "confidence": confidence,
+                    "bbox": [20, 500 + index * 25, 300, 500 + index * 25,
+                             300, 520 + index * 25, 20, 520 + index * 25],
+                })
+            )
+        response = upload(client, requested_fields="copy to")
         assert response.status_code == 200
-        result = response.json()['result']
-        assert result['requested_fields'] == ['complainant_name', 'missing_custom_field']
-        document = result['document']
-        assert document['extracted_fields']['complainant_name']
-        assert document['extracted_fields']['missing_custom_field'] == []
-        assert document['missing_fields'] == ['missing_custom_field']
-        assert document['other_fields']
-        assert document['fields']  # Existing consumers keep the complete map.
+        assert response.json() == {
+            "status": "completed",
+            "fields": {"copy_to": "Regional Office", "copy_to_2": "Head Office"},
+        }
+
+    def test_returns_only_requested_values_and_omits_missing(self, client: TestClient) -> None:
+        response = upload(client, requested_fields="complainant name, missing custom field")
+        assert response.status_code == 200
+        assert response.json() == {
+            "status": "completed",
+            "fields": {"complainant_name": "4. Name of bank"},
+        }
 
     def test_normalized_same_list_reuses_result(self, client: TestClient, provider: MockProvider) -> None:
-        first = upload(client, requested_fields='mobile, account number').json()
+        first = upload(client, requested_fields="mobile, account number").json()
         calls = len(provider.calls)
-        again = upload(client, requested_fields='ACCOUNT_NUMBER, mobile, MOBILE, ').json()
-        assert again['job_id'] == first['job_id']
-        assert again['is_new'] is False
-        assert again['result']['result_version'] == first['result']['result_version']
+        again = upload(client, requested_fields="ACCOUNT_NUMBER, mobile, MOBILE, ").json()
+        assert again == first
         assert len(provider.calls) == calls
 
-    def test_changed_list_reextracts_and_preserves_prior_versions(self, client: TestClient, store: JobStore) -> None:
-        first = upload(client, requested_fields='mobile').json()
-        previous_version = first['result']['result_version']
-        original = store.latest_envelope(first['job_id']).model_dump(mode='json')
-        changed = upload(client, requested_fields='complainant name').json()
-        assert changed['job_id'] == first['job_id']
-        assert changed['document_id'] == first['document_id']
-        assert changed['is_new'] is False
-        assert changed['result']['result_version'] > previous_version
-        history = store.results_for(first['job_id'])
+    def test_changed_list_reextracts_and_preserves_prior_versions(
+        self, client: TestClient, store: JobStore
+    ) -> None:
+        assert upload(client, requested_fields="mobile").status_code == 200
+        job = stored_job(store)
+        original = store.latest_envelope(job.id).model_dump(mode="json")
+        changed = upload(client, requested_fields="complainant name").json()
+        assert changed == {"status": "completed", "fields": {"complainant_name": "4. Name of bank"}}
+        history = store.results_for(job.id)
+        assert history[-1].result_version > job.latest_result_version
         assert [row.result_version for row in history] == list(range(1, len(history) + 1))
-        assert history[previous_version - 1].envelope == original
-        fetched = client.get('/v1/jobs/' + first['job_id']).json()['result']
-        assert fetched['requested_fields'] == ['complainant_name']
-        assert fetched['document']['extracted_fields']['complainant_name']
+        assert history[job.latest_result_version - 1].envelope == original
+        fetched = client.get(f"/v1/jobs/{job.id}").json()["result"]
+        assert fetched["requested_fields"] == ["complainant_name"]
 
-    def test_requested_list_on_bounce_is_stored_but_no_content_is_returned(self, client: TestClient) -> None:
-        first = upload(client, BOUNCE_DOC, requested_fields='mobile').json()
-        assert first['result']['requested_fields'] == ['mobile']
-        assert first['result']['document'] is None
-        changed = upload(client, BOUNCE_DOC, requested_fields='email').json()
-        assert changed['result']['result_version'] > first['result']['result_version']
-        assert changed['result']['requested_fields'] == ['email']
-        assert changed['result']['document'] is None
+    def test_requested_list_on_bounce_is_stored_but_no_content_is_returned(
+        self, client: TestClient, store: JobStore
+    ) -> None:
+        first = upload(client, BOUNCE_DOC, requested_fields="mobile").json()
+        job = stored_job(store, BOUNCE_DOC)
+        assert store.latest_envelope(job.id).requested_fields == ("mobile",)
+        changed = upload(client, BOUNCE_DOC, requested_fields="email").json()
+        latest = store.latest_envelope(job.id)
+        assert latest.result_version > job.latest_result_version
+        assert latest.requested_fields == ("email",)
+        assert first == changed == {"status": "bounced", "fields": {}}
 
-    def test_empty_list_returns_all_fields_in_other_group(self, client: TestClient) -> None:
-        document = upload(client, requested_fields=' , , ').json()['result']['document']
-        assert document['extracted_fields'] == {}
-        assert document['other_fields'] == document['fields']
-        assert document['missing_fields'] == []
+    @pytest.mark.parametrize("fields", [None, "", " , , "])
+    def test_missing_or_empty_list_is_rejected_before_extraction(
+        self, client: TestClient, provider: MockProvider, fields: str | None
+    ) -> None:
+        calls = len(provider.calls)
+        form = {"synthetic": "true"}
+        if fields is not None:
+            form["requested_fields"] = fields
+        response = client.post(
+            "/v1/documents",
+            files={"file": (CLEAN_DOC.name, CLEAN_DOC.read_bytes(), "image/jpeg")},
+            data=form,
+        )
+        assert response.status_code == 422
+        assert len(provider.calls) == calls
 
     def test_invalid_field_list_is_422(self, client: TestClient) -> None:
         assert upload(client, requested_fields='???').status_code == 422
@@ -628,17 +649,18 @@ class TestRequestedFields:
 
 
 def test_extractor_revision_reruns_old_results_without_deleting_history(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+    client: TestClient, store: JobStore, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import app.field_selection as selection
     import app.stages.assemble as assembly
 
-    first = upload(client, requested_fields='address, addressee').json()
-    monkeypatch.setattr(selection, 'EXTRACTION_REVISION', 'letter-next-revision')
-    monkeypatch.setattr(assembly, 'EXTRACTION_REVISION', 'letter-next-revision')
-    fresh = upload(client, requested_fields='address, addressee').json()
-    assert fresh['job_id'] == first['job_id']
-    assert fresh['result']['result_version'] > first['result']['result_version']
-    assert fresh['result']['extraction_revision'] == 'letter-next-revision'
-    cached = upload(client, requested_fields='address, addressee').json()
-    assert cached['result']['result_version'] == fresh['result']['result_version']
+    assert upload(client, requested_fields="address, addressee").status_code == 200
+    job = stored_job(store)
+    monkeypatch.setattr(selection, "EXTRACTION_REVISION", "letter-next-revision")
+    monkeypatch.setattr(assembly, "EXTRACTION_REVISION", "letter-next-revision")
+    fresh = upload(client, requested_fields="address, addressee").json()
+    latest = store.latest_envelope(job.id)
+    assert latest.result_version > job.latest_result_version
+    assert latest.extraction_revision == "letter-next-revision"
+    assert upload(client, requested_fields="address, addressee").json() == fresh
+    assert store.latest_envelope(job.id).result_version == latest.result_version

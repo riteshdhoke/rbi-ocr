@@ -2,7 +2,7 @@
 
 ## Select fields on upload
 
-Add the optional multipart field `requested_fields` with comma-separated names:
+Supply the required multipart field `requested_fields` with comma-separated names:
 
 ```sh
 curl http://127.0.0.1:8000/v1/documents \
@@ -11,38 +11,19 @@ curl http://127.0.0.1:8000/v1/documents \
 ```
 
 Add `-F 'synthetic=true'` for synthetic test data under the laptop profile.
-The test page provides the same input. Names have no allowlist and are normalized
+The test page requires a field list. Names have no allowlist and are normalized
 to snake_case. Blank entries and duplicate names are ignored; the list is limited
 to 4,096 characters. Use descriptive names matching document labels.
 
-In the response envelope:
+The upload response contains `status` and `fields`. Field keys use the normalized
+requested names. Values are strings in the original script. If several distinct
+values match one field, the response adds numbered keys such as `copy_to` and
+`copy_to_2` in document order. Missing fields are
+omitted. A bounced document returns `{"status":"bounced","fields":{}}`.
 
-- `requested_fields`: normalized requested names.
-- `document.extracted_fields`: each requested name maps to an array of Field
-  objects with values, confidence and evidence. Multiple distinct values remain;
-  no match is an empty array.
-- `document.other_fields`: additional discoveries, with their original field keys
-  and the same evidence-bearing Field shape.
-- `document.missing_fields`: requested names with no matching value.
-- `document.fields`: the complete map, retained for existing consumers.
-
-With no list, `extracted_fields` is empty and all discoveries appear in
-`other_fields`. Bounced documents retain the requested names but have `document=null`.
-Label-word matching supports `complainant name` → `name_of_complainant`; it does
-not infer arbitrary synonyms. Offline semantic extraction limits still apply.
-
-Submitting the same bytes and equivalent list reuses the latest result. Changing
-the list reruns extraction, retaining the same job ID and appending result versions.
-`is_new=false` means the job already existed, even when a new result was produced.
-`GET /v1/jobs/{job_id}` returns the latest selection and groups. HTTP 409 means that
-an extraction for the same document is still running; retry after it completes.
-
-
-> Extraction update: open field discovery is now enabled by default. Offline
-> results can include additional labeled fields beyond the six-field examples
-> below. See [Open field extraction](OPEN-FIELD-EXTRACTION.md) for behavior,
-> provenance, configuration, architecture and limits.
-
+Missing or empty lists return HTTP 422 before extraction. Resubmitting the same
+bytes and an equivalent list reuses the stored extraction. Changing the list runs
+extraction again. HTTP 409 means an extraction for the document is already running.
 
 **Audience: a developer who has to call this service from their own system.** You do not
 need to know how it works inside. This document tells you what to send, what comes back,
@@ -138,7 +119,7 @@ Two consequences for you as a consumer:
 
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/v1/documents` | Submit one document; get the result envelope back. |
+| `POST` | `/v1/documents` | Extract requested field values from one document. |
 | `GET` | `/v1/jobs/{job_id}` | Re-read a job and its latest envelope. |
 | `GET` | `/healthz` | Is the service up, which models are loaded, is the database reachable. |
 | `GET` | `/metrics` | Prometheus text exposition. |
@@ -157,6 +138,7 @@ one-page latency is around 1.4 seconds (median), 3.9 seconds at the 95th percent
 | Field | Type | Required | Meaning |
 |---|---|---|---|
 | `file` | file | **yes** | The document. PDF, JPEG or PNG. Rejected above `API_MAX_UPLOAD_BYTES` (64 MB by default). |
+| `requested_fields` | string | **yes** | Comma-separated names of the fields to extract. |
 | `synthetic` | boolean | conditional | Declares the payload to be generated test data. **Required under the `laptop` deployment profile; ignored under `cpu_node`.** See the note below. |
 | `sender` | string | no | Who submitted it, typically an email address. Used only for soft-duplicate detection ([§9](#9-idempotency-and-soft-duplicates)). |
 | `subject` | string | no | The mail subject. Same purpose. |
@@ -176,6 +158,7 @@ one-page latency is around 1.4 seconds (median), 3.9 seconds at the 95th percent
 ```bash
 curl -X POST "http://127.0.0.1:8000/v1/documents" \
   -F "file=@complaint.jpg;type=image/jpeg" \
+  -F "requested_fields=complainant name,mobile,account number" \
   -F "sender=complainant@example.in" \
   -F "subject=Unauthorised debit - CMS/2026/401687"
 ```
@@ -192,6 +175,7 @@ with open("complaint.jpg", "rb") as fh:
         f"{BASE}/v1/documents",
         files={"file": ("complaint.jpg", fh, "image/jpeg")},
         data={
+            "requested_fields": "complainant name,mobile,account number",
             "sender": "complainant@example.in",
             "subject": "Unauthorised debit - CMS/2026/401687",
             # "synthetic": "true",   # only needed against a laptop-profile instance
@@ -202,21 +186,19 @@ with open("complaint.jpg", "rb") as fh:
 response.raise_for_status()
 body = response.json()
 
-print(body["job_id"], body["status"], body["is_new"])
-envelope = body["result"]
+print(body["status"], body["fields"])
 ```
 
 **Response body (`SubmissionResponse`):**
 
-| Field | Type | Meaning |
-|---|---|---|
-| `job_id` | string | Opaque id for this processing job. Random; use it with `GET /v1/jobs/{job_id}`. |
-| `document_id` | string | `sha256:<hex>` of the uploaded bytes. Stable: the same file always produces the same value. |
-| `is_new` | boolean | `false` means this exact file was submitted before and nothing was reprocessed — see [§9](#9-idempotency-and-soft-duplicates). |
-| `status` | string | `queued`, `running`, `completed`, `bounced`, or `failed`. |
-| `soft_duplicate_of` | string \| null | `job_id` of an earlier job that probably repeats this complaint. Advisory. |
-| `soft_duplicate_reason` | string \| null | `"same_sender_subject_day"`, or `null`. |
-| `result` | object \| null | The envelope. `null` only while a queued job has produced none. |
+```json
+{
+  "status": "completed",
+  "fields": {
+    "bank_name": "Canara Bank"
+  }
+}
+```
 
 ### 2.2 `GET /v1/jobs/{job_id}`
 
@@ -783,7 +765,7 @@ Guarantees:
 
 | | Polling | Webhook |
 |---|---|---|
-| **How** | `POST /v1/documents` returns the envelope synchronously; `GET /v1/jobs/{id}` for later versions. | Configure `WEBHOOK_URL`; every version is POSTed to you as it is published. |
+| **How** | `POST /v1/documents` returns requested values synchronously; `GET /v1/jobs/{id}` serves the stored envelope to callers with the job ID. | Configure `WEBHOOK_URL`; every version is POSTed to you as it is published. |
 | **Use when** | You submit one document and want the answer in the same call. This is the normal case and covers most callers. | You need to know about version 2 without asking, or you submit in bulk. |
 | **Cost** | If `is_final` is `false`, you must re-`GET` until it is `true`. | You must run an HTTPS endpoint and verify signatures. |
 
@@ -1123,20 +1105,9 @@ roll-up is `escalation_flag`.
 
 ### 9.1 Idempotency — exact, byte-level
 
-`document_id` is `sha256:<hex>` of the uploaded bytes, and the store makes it unique.
-**Submitting the same bytes twice never reprocesses the document.** The second call returns
-the *same* job and the envelope the first call produced, with `is_new: false`. Verified on a
-live instance: the second submission of the same file returned `is_new: false` and an
-identical envelope.
-
-This makes `POST /v1/documents` safe to retry after a network timeout: you get the original
-result, not a duplicate job.
-
-```python
-body = submit(path)
-if not body["is_new"]:
-    print("already processed as", body["job_id"])
-```
+The store keys jobs by the SHA-256 of the uploaded bytes. Submitting the same
+bytes and an equivalent field list reuses the latest extraction for that job.
+Submitting a different list records a new version under the same job.
 
 **It keys on bytes, not on content.** Two PDFs that differ only in an embedded modification
 date are two documents. That is deliberate: pretending otherwise would silently drop a
@@ -1152,23 +1123,9 @@ Separately, the service flags a job that *probably repeats* an earlier complaint
   `CMS/2026/401687` live in subjects and are the most discriminating thing in them.
 - **Effect:** `soft_duplicate_of` names the earlier job and `soft_duplicate_reason` is
   `"same_sender_subject_day"`.
-- **It changes nothing else.** The document is still processed in full and a complete
-  envelope is returned. It is a hint for your case-management system, not a rejection.
-
-Only fires when **both** `sender` and `subject` were supplied. Omit them and the field is
-always `null`.
-
-Real example (second document from the same sender and subject on the same day):
-
-```json
-{
-  "job_id": "1a1a1f28d59c4036b3240176d64529b1",
-  "is_new": true,
-  "status": "bounced",
-  "soft_duplicate_of": "7c5b49126dd042b5904ea78f80878b2e",
-  "soft_duplicate_reason": "same_sender_subject_day"
-}
-```
+The job endpoint shows the advisory flag. The upload response contains the
+requested fields. Both `sender` and `subject` are required for soft-duplicate
+matching.
 
 ### 9.3 Which layer should deduplicate?
 

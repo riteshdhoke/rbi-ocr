@@ -1,14 +1,7 @@
 """Request and response shapes for the HTTP surface.
 
-Deliberately thin.  :class:`~app.contracts.envelope.ResultEnvelope` **is** the
-product and is returned as itself — re-modelling it here would create a second
-definition of the thing the JSON Schema in ``docs/schema/`` pins, and the two
-would drift on the first field anyone added.  What lives here is only the
-envelope's *wrapper*: the idempotency answer, the job view, and the health
-report, none of which the pipeline knows about.
-
-This module does NOT handle: validation of the envelope (its own models do),
-authentication, or pagination.
+Uploads return a compact map of requested values. The job endpoint returns
+the original envelope for audit and review.
 """
 
 from __future__ import annotations
@@ -29,26 +22,12 @@ __all__ = [
 
 
 class SubmissionResponse(BaseModel):
-    """Answer to ``POST /v1/documents``.
-
-    ``is_new=false`` with a populated ``result`` is the idempotent path: the
-    same sha256 arrived before. An unchanged requested-field list reuses the
-    saved result; changing that list appends a fresh extraction version.
-    """
+    """Requested values returned by ``POST /v1/documents``."""
 
     model_config = ConfigDict(extra="forbid")
 
-    job_id: str
-    document_id: str
-    #: False when this sha256 had already been submitted (BUILD-BRIEF M3).
-    is_new: bool
     status: str
-    #: The job this one probably repeats — same sender, subject and day.
-    soft_duplicate_of: str | None = None
-    #: Machine-readable, ``None`` when this is not a soft duplicate.
-    soft_duplicate_reason: str | None = None
-    #: The latest envelope. ``None`` only while a queued job has produced none.
-    result: ResultEnvelope | None = None
+    fields: dict[str, str]
 
 
 class JobResponse(BaseModel):

@@ -11,6 +11,6 @@
   "app/api/routes.py": "5a211f551baff90c23864792d6877c81169aa26897a2696df800481757eab512",
   "app/api/schemas.py": "df57d95f62bbab8559684fb5e3cdc8d3479c736013e52ff010f94176d0da431d",
   "app/review_ui/__init__.py": "1f8587dede692898c2cb9b7ad25573fde83617c6eec0ed2cffee94d0746cbfd9",
-  "app/review_ui/static/review_ui.js": "a401a018f26d6efdc0bf1f8464716dcaa6012fc65e8ac0db16c7f52f2342083e",
-  "app/review_ui/static/test_page.html": "992d6b35dd4aea2c83c3d67ecef0b9c80f83d9ff3c8ae8ee48be892eeef2d155"
+  "app/review_ui/static/review_ui.js": "ae81394e3bbfd06d0567ced4fd58c417eafadd9f71cdfd7f9c3ae72edf5dbefb",
+  "app/review_ui/static/test_page.html": "5c95d7c7657326b72fc3be7c28368300550ad4aebad6f98edc50d30567f0463e"
 }

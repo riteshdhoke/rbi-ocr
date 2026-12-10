@@ -172,7 +172,14 @@ def create_app(
     if STATIC_DIR.is_dir():
         from fastapi.staticfiles import StaticFiles
 
-        application.mount("/ui", StaticFiles(directory=STATIC_DIR), name="ui")
+        class ReviewStaticFiles(StaticFiles):
+            async def get_response(self, path, scope):
+                response = await super().get_response(path, scope)
+                if path.endswith(".html"):
+                    response.headers["Cache-Control"] = "no-cache"
+                return response
+
+        application.mount("/ui", ReviewStaticFiles(directory=STATIC_DIR), name="ui")
     _install_error_handlers(application)
     return application
 

@@ -9,13 +9,20 @@ from __future__ import annotations
 import math
 import re
 import statistics
+from collections.abc import Sequence
 
 from app.contracts.envelope import Field
 from app.contracts.ocr import OCRLine, OCRPage, TextSpan
+from app.field_selection import matches_field
 from app.stages.s5_evidence import field_from_spans
 
 _EMAIL = re.compile(
     r"(?<![\w.+-])[\w.!#$%&'*+/=?^`{|}~-]+@[\w-]+(?:\.[\w-]+)+", re.UNICODE
+)
+_MOBILE = re.compile(
+    r"^\s*(?:mobile|mob\.?|cell|phone)(?:\s*(?:no\.?|number))?"
+    r"\s*[:.：-]?\s*(?P<value>(?:\+91[ -]?)?[6-9][0-9]{4}[ -]?[0-9]{5})(?![\w-])",
+    re.IGNORECASE,
 )
 _GREETING = re.compile(
     r"^\s*(?:dear|hi|hello)\s+(?P<name>[^,!:;]+)[,!:]?\s*$", re.IGNORECASE
@@ -125,8 +132,13 @@ def _address_blocks(page: OCRPage) -> list[Field]:
     return results
 
 
-def discover_letter_fields(page: OCRPage) -> dict[str, Field]:
+def discover_letter_fields(
+    page: OCRPage, *, requested_fields: Sequence[str] = (),
+) -> dict[str, Field]:
     fields: dict[str, Field] = {}
+
+    def wanted(name: str) -> bool:
+        return not requested_fields or any(matches_field(name, key) for key in requested_fields)
 
     def add(name: str, value: Field):
         key, i = name, 2
@@ -136,8 +148,22 @@ def discover_letter_fields(page: OCRPage) -> dict[str, Field]:
             key, i = f"{name}_{i}", i + 1
         fields[key] = value
 
-    for line in page.lines:
+    want_mobile, want_email = wanted("mobile"), wanted("email")
+    for line in page.lines if want_mobile or want_email else ():
         if line.confidence < 0.85:
+            continue
+        mobile = _MOBILE.match(line.text) if want_mobile else None
+        if mobile:
+            start, end = mobile.span("value")
+            add(
+                "mobile",
+                field_from_spans(
+                    page,
+                    [TextSpan(line_index=line.line_index, start=start, end=end)],
+                    source="ocr_layout",
+                ),
+            )
+        if not want_email:
             continue
         for match in _EMAIL.finditer(line.text):
             # Sentence punctuation is outside the address, never an inferred fix.
@@ -156,8 +182,16 @@ def discover_letter_fields(page: OCRPage) -> dict[str, Field]:
                     source="ocr_layout",
                 ),
             )
-    for address in _address_blocks(page):
-        add("postal_address", address)
+    if wanted("postal_address"):
+        for address in _address_blocks(page):
+            add("postal_address", address)
+
+    sender_name = wanted("sender_name")
+    sender_designation = wanted("sender_designation")
+    recipient_name = wanted("recipient_name")
+    letter_content = wanted("letter_content")
+    if not (sender_name or sender_designation or recipient_name or letter_content):
+        return fields
 
     lines = page.lines
     greeting = next(
@@ -173,7 +207,7 @@ def discover_letter_fields(page: OCRPage) -> dict[str, Field]:
     start, match = greeting
     line = lines[start]
     name = match.group("name").strip()
-    if _name(name):
+    if recipient_name and _name(name):
         name_start = line.text.find(name, match.start("name"))
         add(
             "recipient_name",
@@ -199,7 +233,7 @@ def discover_letter_fields(page: OCRPage) -> dict[str, Field]:
     )
     if closing is None:
         return fields
-    if closing + 1 < len(lines):
+    if (sender_name or sender_designation) and closing + 1 < len(lines):
         signature = lines[closing + 1]
         close = lines[closing]
         height = max(close.bbox[1::2]) - min(close.bbox[1::2])
@@ -210,11 +244,12 @@ def discover_letter_fields(page: OCRPage) -> dict[str, Field]:
             <= min(signature.bbox[1::2]) - min(close.bbox[1::2])
             <= max(120, height * 3)
         ):
-            add(
-                "sender_name",
-                field_from_spans(page, [_full(signature)], source="ocr_layout"),
-            )
-            if closing + 2 < len(lines):
+            if sender_name:
+                add(
+                    "sender_name",
+                    field_from_spans(page, [_full(signature)], source="ocr_layout"),
+                )
+            if sender_designation and closing + 2 < len(lines):
                 role = lines[closing + 2]
                 if (
                     role.confidence >= 0.85
@@ -227,6 +262,8 @@ def discover_letter_fields(page: OCRPage) -> dict[str, Field]:
                         "sender_designation",
                         field_from_spans(page, [_full(role)], source="ocr_layout"),
                     )
+    if not letter_content:
+        return fields
     height = statistics.median(
         max(item.bbox[1::2]) - min(item.bbox[1::2])
         for item in lines[start : closing + 1]

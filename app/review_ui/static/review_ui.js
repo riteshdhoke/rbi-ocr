@@ -157,6 +157,12 @@
       }
       if (!response.ok) {
         var detail = payload && (payload.detail || payload.message || payload.code);
+        if (response.status === 422 && Array.isArray(detail) && detail.some(function (item) {
+          return item.type === "missing" && Array.isArray(item.loc) &&
+            item.loc[0] === "body" && item.loc[1] === "requested_fields";
+        })) {
+          throw new Error("The API did not receive Fields to extract. Reload the upload page and enter at least one field before uploading.");
+        }
         throw new Error("HTTP " + response.status + " " + response.statusText +
           (detail ? " — " + JSON.stringify(detail) : (body ? " — " + body.slice(0, 300) : "")));
       }
@@ -172,11 +178,11 @@
   // so the server sees an explicit statement rather than a missing field —
   // omitting it entirely is what made every upload through this page fail
   // under the default profile with a residency violation.
-  function postDocument(base, file, fieldName, synthetic, requestedFields) {
+  function submitRequestedDocument(base, options) {
     var form = new FormData();
-    form.append(fieldName || "file", file, file.name);
-    form.append("synthetic", synthetic ? "true" : "false");
-    form.append("requested_fields", requestedFields || "");
+    form.append("file", options.file, options.file.name);
+    form.append("synthetic", options.synthetic ? "true" : "false");
+    form.append("requested_fields", options.requestedFields);
     return global.fetch(apiUrl(base, "/v1/documents"), {
       method: "POST",
       body: form
@@ -755,7 +761,7 @@
     normaliseBase: normaliseBase,
     apiUrl: apiUrl,
     describeError: describeError,
-    postDocument: postDocument,
+    submitRequestedDocument: submitRequestedDocument,
     fetchJob: fetchJob,
     fetchHealth: fetchHealth,
     unwrapEnvelope: unwrapEnvelope,

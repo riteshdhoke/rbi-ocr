@@ -428,7 +428,8 @@ class DocumentResult(BaseModel):
     fields: dict[str, Field] = _Field(default_factory=dict)
     #: Requested names map to zero or more distinct evidence-bearing values.
     extracted_fields: dict[str, list[Field]] = _Field(default_factory=dict)
-    other_fields: dict[str, Field] = _Field(default_factory=dict)
+    # Accept the old key when loading historical results, but omit it from output.
+    other_fields: dict[str, Field] = _Field(default_factory=dict, exclude=True)
     missing_fields: tuple[str, ...] = ()
     complaint_summary: ComplaintSummary | None = None
     #: Closed tag set for supporting documents (PRD P1-3); no field extraction.
@@ -553,7 +554,11 @@ class ResultEnvelope(BaseModel):
 
     @model_validator(mode="after")
     def _envelope_consistency(self) -> Self:
-        from app.field_selection import parse_requested_fields, partition_fields
+        from app.field_selection import (
+            matches_field,
+            parse_requested_fields,
+            partition_fields,
+        )
 
         self.requested_fields = parse_requested_fields(self.requested_fields)
         if self.document is not None:
@@ -561,7 +566,15 @@ class ResultEnvelope(BaseModel):
                 self.document.fields, self.requested_fields
             )
             self.document.extracted_fields = extracted
-            self.document.other_fields = other
+            if self.requested_fields:
+                self.document.fields = {
+                    name: field for name, field in self.document.fields.items()
+                    if any(matches_field(name, key) and field in values
+                           for key, values in extracted.items())
+                }
+                self.document.other_fields = {}
+            else:
+                self.document.other_fields = other
             self.document.missing_fields = missing
         seen: set[int] = set()
         previous = 0

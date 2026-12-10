@@ -1,10 +1,8 @@
 """The four endpoints.
 
 ``POST /v1/documents``
-    Multipart upload, synchronous pipeline, envelope back.  Idempotent on the
-    sha256 of the bytes: the same attachment returns the same job with
-    ``is_new=false`` and the envelope that was already produced, and the
-    pipeline does not run a second time.
+    Multipart upload and synchronous extraction of the requested values.
+    Equivalent field lists for the same attachment reuse the stored result.
 
 ``GET /v1/jobs/{job_id}``
     The job record plus its latest envelope and the list of versions published.
@@ -53,7 +51,7 @@ from app.contracts.errors import DocumentRejected, PipelineError, ProviderError
 from app.pipeline import run_document
 from app.providers.factory import PROVIDER_PROFILE_GAUGE
 from app.settings import Settings
-from app.storage.models import Job, JobStatus
+from app.storage.models import JobStatus
 from app.storage.repository import JobStore
 
 __all__ = ["build_router", "model_artifact_report"]
@@ -92,11 +90,18 @@ def build_router() -> APIRouter:
     @router.post(
         "/v1/documents",
         response_model=SubmissionResponse,
-        summary="Submit one document and get its result envelope",
+        summary="Extract the requested values from one document",
     )
     async def submit_document(
         request: Request,
         file: Annotated[UploadFile, File(description="The attachment.")],
+        requested_fields: Annotated[
+            str,
+            Form(
+                max_length=4096,
+                description="Comma-separated field names to extract. At least one field is required.",
+            ),
+        ],
         synthetic: Annotated[
             bool,
             Form(
@@ -108,13 +113,6 @@ def build_router() -> APIRouter:
         ] = False,
         sender: Annotated[str | None, Form()] = None,
         subject: Annotated[str | None, Form()] = None,
-        requested_fields: Annotated[
-            str,
-            Form(
-                max_length=4096,
-                description="Comma-separated field names to extract; additional discoveries are returned as other_fields.",
-            ),
-        ] = "",
         store: Annotated[JobStore, Depends(_store)] = None,  # type: ignore[assignment]
         settings: Annotated[Settings, Depends(_settings)] = None,  # type: ignore[assignment]
     ) -> SubmissionResponse:
@@ -131,6 +129,8 @@ def build_router() -> APIRouter:
 
         try:
             wanted = parse_requested_fields(requested_fields)
+            if not wanted:
+                raise ValueError("Enter at least one field to extract.")
         except ValueError as failure:
             raise RequestValidationError(
                 [
@@ -179,19 +179,16 @@ def build_router() -> APIRouter:
                 record.job.id,
                 record.job.latest_result_version,
             )
-            return _submission(record.job, previous, False)
+            return _submission(record.job.status, previous)
 
         job_id = record.job.id
         store.set_status(job_id, JobStatus.RUNNING)
-        published: list[ResultEnvelope] = []
-
         def on_envelope(envelope: ResultEnvelope) -> None:
             store.record_result(job_id, envelope)
-            published.append(envelope)
             state.dispatcher.publish(job_id, envelope)
 
         try:
-            run_document(
+            result = run_document(
                 data,
                 provider=state.provider,
                 settings=settings,
@@ -219,8 +216,7 @@ def build_router() -> APIRouter:
             )
             raise
 
-        job = store.get_job(job_id)
-        return _submission(job, published[-1] if published else None, record.is_new)
+        return _submission(store.get_job(job_id).status, result.final)
 
     @router.get(
         "/v1/jobs/{job_id}",
@@ -433,18 +429,31 @@ class _TooLarge(PipelineError):
     http_status = 413
 
 
-def _submission(
-    job: Job, envelope: ResultEnvelope | None, is_new: bool
-) -> SubmissionResponse:
-    return SubmissionResponse(
-        job_id=job.id,
-        document_id=job.document_id,
-        is_new=is_new,
-        status=job.status,
-        soft_duplicate_of=job.soft_duplicate_of,
-        soft_duplicate_reason=job.soft_duplicate_reason,
-        result=envelope,
-    )
+def _submission(status: str, envelope: ResultEnvelope) -> SubmissionResponse:
+    fields: dict[str, str] = {}
+    if envelope.document is not None:
+        groups = envelope.document.extracted_fields
+        reserved = set(groups)
+        for name, candidates in groups.items():
+            ordered = sorted(
+                candidates,
+                key=lambda candidate: (
+                    candidate.evidence.page_no,
+                    candidate.evidence.span.line_index,
+                    candidate.evidence.span.start,
+                ),
+            )
+            values = [candidate.value for candidate in ordered if candidate.value is not None]
+            if not values:
+                continue
+            fields[name] = values[0]
+            suffix = 2
+            for value in values[1:]:
+                while f"{name}_{suffix}" in reserved:
+                    suffix += 1
+                fields[f"{name}_{suffix}"] = value
+                suffix += 1
+    return SubmissionResponse(status=status, fields=fields)
 
 
 def model_artifact_report(settings: Settings) -> tuple[ModelArtifactReport, ...]:

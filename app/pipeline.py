@@ -110,6 +110,7 @@ from app.contracts.ocr import (
     PageClassLabel,
     RawField,
 )
+from app.field_selection import matches_field
 from app.providers.base import JobBudget, ModelProvider, PageImage, use_job_budget
 from app.providers.factory import require_synthetic_corpus_file
 from app.providers.local import UNDETERMINED_SCRIPT
@@ -125,7 +126,12 @@ from app.stages.s1b_bypass import BypassResult, BypassVerdict, bypass_document
 from app.stages.s2_script import identify_script
 from app.stages.s2b_lid import identify_line_languages
 from app.stages.s3_classify import ClassificationResult, classify_page
-from app.stages.s4_ocr import Tier1Result, page_is_sideways, run_tier1
+from app.stages.s4_ocr import (
+    Tier1Result,
+    normalise_ocr_illumination,
+    page_is_sideways,
+    run_tier1,
+)
 from app.stages.s4_router import (
     EscalationDecision,
     EscalationSignals,
@@ -136,6 +142,7 @@ from app.stages.s4b_vlm import Tier2Result, apply_tier2, escalate_page
 from app.stages.s4c_handwriting import extract_handwritten_page
 from app.stages.s5_slm import build_extraction_contexts, extract_pages
 from app.stages.s5_validators import (
+    VALIDATOR_FIELD_NAMES,
     BankTable,
     IFSCMaster,
     ValidatorReport,
@@ -466,8 +473,7 @@ def run_document(
         ifsc_master: overrides the master named by ``IFSC_MASTER_PATH`` (Q8).
         strict_rejections: re-raise ``DocumentRejected`` instead of returning a
             bounce envelope.
-        requested_fields: user-selected field names to prioritize, while still
-            discovering extra fields. Published results include both groups.
+        requested_fields: field names to extract when a list is supplied.
         starting_result_version: next append-only version when re-extracting
             an existing job; defaults to 1 for a new document.
 
@@ -587,7 +593,8 @@ def run_document(
     ]
 
     report = _run_validators(
-        outcomes, master=master, bank_table=bank_table, timings=timings
+        outcomes, master=master, bank_table=bank_table, timings=timings,
+        requested_fields=requested_fields if active.PROVIDER_PROFILE.value != "laptop" else (),
     )
     _route_pages(outcomes, document_id=document_id, report=report, settings=active)
     _extract_fields(
@@ -635,7 +642,8 @@ def run_document(
             budget=budget,
         )
         report = _run_validators(
-            outcomes, master=master, bank_table=bank_table, timings=timings
+            outcomes, master=master, bank_table=bank_table, timings=timings,
+            requested_fields=requested_fields if active.PROVIDER_PROFILE.value != "laptop" else (),
         )
         _extract_fields(
             outcomes,
@@ -894,8 +902,14 @@ def _process_page(
         )
     else:
         with timings.stage("s4_ocr", page_no):
+            ocr_image = None if bypass_lines is not None else image
+            if (
+                ocr_image is not None
+                and QualityFlag.SHADOW_DETECTED in assessment.quality_flags
+            ):
+                ocr_image = normalise_ocr_illumination(ocr_image)
             tier1 = run_tier1(
-                None if bypass_lines is not None else image,
+                ocr_image,
                 provider=provider,
                 page_no=page_no,
                 settings=settings,
@@ -1034,11 +1048,22 @@ def _run_validators(
     master: IFSCMaster,
     bank_table: BankTable,
     timings: _Timings,
+    requested_fields: Sequence[str] = (),
 ) -> ValidatorReport:
     """Deterministic extraction over every non-bounced page, in one pool."""
     pages = [outcome.page for outcome in outcomes if not outcome.bounced]
+    selected = None
+    if requested_fields:
+        selected = [
+            name for name in VALIDATOR_FIELD_NAMES
+            if any(
+                matches_field(candidate, wanted)
+                for candidate in (("complaint_date", "transaction_date") if name == "date" else (name,))
+                for wanted in requested_fields
+            )
+        ]
     with timings.stage("s5_validators"):
-        return run_validators(pages, ifsc_master=master, bank_table=bank_table)
+        return run_validators(pages, ifsc_master=master, bank_table=bank_table, validators=selected)
 
 
 # --------------------------------------------------------------------------- #
@@ -1213,6 +1238,7 @@ def _extract_fields(
         contexts = build_extraction_contexts(
             [outcome.page for outcome in candidates],
             target_fields=requested_fields or None,
+            requested_only=bool(requested_fields),
             document_id=document_id,
             page_classes={
                 outcome.page_no: (
@@ -1256,7 +1282,10 @@ def _extract_fields(
         )
         return
     for context, fields in zip(contexts, results, strict=True):
-        by_page[context.page_no].raw_fields = dict(fields)
+        by_page[context.page_no].raw_fields = {
+            name: raw for name, raw in fields.items()
+            if not requested_fields or any(matches_field(name, key) for key in requested_fields)
+        }
 
 
 def _page_script(outcome: PageOutcome) -> str:

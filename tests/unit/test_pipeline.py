@@ -1271,12 +1271,13 @@ def test_requested_names_reach_model_context_and_persist_in_grouped_result(
     result = run_document(CLEAN_DOC, provider=provider, settings=settings,
                           requested_fields=['custom reference'], starting_result_version=5)
     assert contexts
-    assert all(ctx.discover_fields and ctx.target_fields == ['custom_reference'] for ctx in contexts)
+    assert all(ctx.requested_only and not ctx.discover_fields and ctx.target_fields == ['custom_reference'] for ctx in contexts)
     assert result.envelopes[0].result_version == 5
     final = result.envelopes[-1]
     assert final.requested_fields == ('custom_reference',)
     assert final.document.extracted_fields['custom_reference'][0].value == '4. Name of bank'
-    assert final.document.other_fields
+    assert not final.document.other_fields
+    assert set(final.document.fields) == {"custom_reference"}
 
 
 @pytest.mark.parametrize("ratio, vlm_outcome", [

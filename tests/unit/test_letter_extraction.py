@@ -93,6 +93,23 @@ def test_grouping_does_not_confuse_email_with_postal_address_or_sender_with_addr
     assert "email" not in other
 
 
+def test_requested_mobile_number_without_colon_uses_only_the_value_as_evidence():
+    p = letter()
+    text = "Mobile No.98765 43210"
+    p.lines.extend([line(11, text), line(12, "Account No.98765432101")])
+
+    extracted, _, missing = partition_fields(
+        discover_letter_fields(p), parse_requested_fields("mobile no")
+    )
+
+    assert not missing
+    value, = extracted["mobile_no"]
+    assert value.value == "98765 43210"
+    span = value.evidence.span
+    assert span.line_index == 11
+    assert text[span.start:span.end] == value.value
+
+
 def test_uncertain_address_or_designation_is_not_completed_from_expected_text():
     p = letter()
     p.lines[1] = p.lines[1].model_copy(

@@ -93,7 +93,7 @@ a staging machine at all; use section 3a.
 | `design/` | The original specification documents. Background reading, not needed to deploy. |
 | `requirements.txt`, `requirements-dev.txt`, `constraints.txt` | The dependency list and the exact versions. Section 3. |
 | `.env.example` | Template for configuration. Section 7. |
-| `alembic/`, `docker-compose.yml` | Database migrations and an optional container topology. Not needed for the single-node install. |
+| `alembic/`, `docker-compose.yml` | Database migrations and an optional container topology. The migrations are needed when upgrading an existing database; a fresh single-node SQLite install can still create its tables on startup. |
 
 **Not in bundle 1, deliberately:** `models/` (bundle 2), `.venv/` (you build it —
 section 3), corpus images (bundle 2), and `.env` (it may contain a secret; the bundle
@@ -1817,15 +1817,31 @@ system.
 With the default `DATABASE_URL`, SQLite creates `data/runtime/app.sqlite` (plus `-wal` and
 `-shm` companions) the first time the service starts. Nothing to do.
 
-For a PostgreSQL deployment, run the migrations once before first start:
+For an existing deployment, run the migrations before starting the updated API:
 
 ```
-.venv\Scripts\python.exe -m alembic upgrade head
+.venv\Scripts\python.exe -m alembic -c alembic/alembic.ini upgrade head
 ```
 
 Do not rely on automatic table creation there: it produces whatever the code says today,
 with no record of how it got there, which is the thing a migration history exists to
 prevent.
+
+Revision `0002_purge_legacy_results` removes stored results and webhook payloads whose
+schema is not `2.0.0`, then resets affected job pointers so resubmitting those documents
+runs extraction in the current format. Run the migration against each existing
+environment before starting the updated API. The API also ignores unsupported stored
+result schemas if a deployment missed the migration, so stale rows cannot trigger a
+Pydantic validation exception during a request.
+
+If an existing SQLite database was created directly by the app and has no
+`alembic_version` table, confirm its tables match revision `0001_initial`, then record
+that baseline once and apply later revisions:
+
+```
+.venv/bin/python -m alembic -c alembic/alembic.ini stamp 0001_initial
+.venv/bin/python -m alembic -c alembic/alembic.ini upgrade head
+```
 
 ---
 

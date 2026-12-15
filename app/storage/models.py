@@ -205,7 +205,7 @@ class Job(Base):
     #: can be emitted before the job it references and SQLite's
     #: ``PRAGMA foreign_keys=ON`` (correctly) refuses it.
     results: Mapped[list[Result]] = relationship(
-        back_populates="job", order_by="Result.result_version", lazy="selectin"
+        back_populates="job", order_by="Result.result_version"
     )
     audit_events: Mapped[list[AuditEvent]] = relationship(
         back_populates="job", order_by="AuditEvent.id"

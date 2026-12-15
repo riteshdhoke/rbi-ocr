@@ -5,7 +5,7 @@
     Equivalent field lists for the same attachment reuse the stored result.
 
 ``GET /v1/jobs/{job_id}``
-    The job record plus its latest envelope and the list of versions published.
+    The job record plus its latest requested values and published versions.
 
 ``GET /healthz``
     Profile banner, models present/absent, the provider gauge, database
@@ -44,10 +44,15 @@ from app.api.schemas import (
     ModelArtifactReport,
     RouteStats,
     StatsResponse,
-    SubmissionResponse,
 )
-from app.contracts.envelope import ResultEnvelope
 from app.contracts.errors import DocumentRejected, PipelineError, ProviderError
+from app.contracts.requested import (
+    REQUESTED_SCHEMA_VERSION,
+    PublishedResult,
+    RequestedResult,
+    RequestedValues,
+    public_result,
+)
 from app.pipeline import run_document
 from app.providers.factory import PROVIDER_PROFILE_GAUGE
 from app.settings import Settings
@@ -65,9 +70,6 @@ _MODEL_ARTIFACTS: tuple[tuple[str, str], ...] = (
     ("ocr_detection", "ocr/det.onnx"),
     ("ocr_rec_latin", "ocr/rec_latn.onnx"),
     ("ocr_rec_devanagari", "ocr/rec_deva.onnx"),
-    ("language_id", "lid/lid.176.ftz"),
-    ("translation", "mt/indic-en/model.bin"),
-    ("page_classifier_fusion", "classifier/fusion.json"),
 )
 
 
@@ -89,7 +91,7 @@ def build_router() -> APIRouter:
 
     @router.post(
         "/v1/documents",
-        response_model=SubmissionResponse,
+        response_model=RequestedValues,
         summary="Extract the requested values from one document",
     )
     async def submit_document(
@@ -115,7 +117,7 @@ def build_router() -> APIRouter:
         subject: Annotated[str | None, Form()] = None,
         store: Annotated[JobStore, Depends(_store)] = None,  # type: ignore[assignment]
         settings: Annotated[Settings, Depends(_settings)] = None,  # type: ignore[assignment]
-    ) -> SubmissionResponse:
+    ) -> RequestedValues:
         """Ingest, process and store one document.
 
         Raises:
@@ -170,7 +172,8 @@ def build_router() -> APIRouter:
             )
         if (
             record.job.status != JobStatus.FAILED.value
-            and previous is not None
+            and isinstance(previous, RequestedResult)
+            and previous.is_final
             and previous.requested_fields == wanted
             and previous.extraction_revision == EXTRACTION_REVISION
         ):
@@ -179,11 +182,11 @@ def build_router() -> APIRouter:
                 record.job.id,
                 record.job.latest_result_version,
             )
-            return _submission(record.job.status, previous)
+            return previous.values(status=record.job.status)
 
         job_id = record.job.id
         store.set_status(job_id, JobStatus.RUNNING)
-        def on_envelope(envelope: ResultEnvelope) -> None:
+        def on_envelope(envelope: PublishedResult) -> None:
             store.record_result(job_id, envelope)
             state.dispatcher.publish(job_id, envelope)
 
@@ -198,6 +201,7 @@ def build_router() -> APIRouter:
                 requested_fields=wanted,
                 starting_result_version=record.job.latest_result_version + 1,
                 on_envelope=on_envelope,
+                compact=True,
             )
         except (ProviderError, DocumentRejected) as failure:
             store.set_status(
@@ -216,12 +220,14 @@ def build_router() -> APIRouter:
             )
             raise
 
-        return _submission(store.get_job(job_id).status, result.final)
+        final = result.final
+        assert isinstance(final, RequestedResult)
+        return final.values()
 
     @router.get(
         "/v1/jobs/{job_id}",
         response_model=JobResponse,
-        summary="The job record and its latest envelope",
+        summary="The job record and its latest requested values",
     )
     async def get_job(
         job_id: str,
@@ -233,6 +239,7 @@ def build_router() -> APIRouter:
             JobNotFound: mapped to 404 by the application's handler.
         """
         job = store.get_job(job_id)
+        result = store.latest_envelope(job_id, at_version=job.latest_result_version)
         return JobResponse(
             job_id=job.id,
             document_id=job.document_id,
@@ -244,8 +251,8 @@ def build_router() -> APIRouter:
             soft_duplicate_of=job.soft_duplicate_of,
             soft_duplicate_reason=job.soft_duplicate_reason,
             error_code=job.error_code,
-            versions=tuple(result.result_version for result in job.results),
-            result=store.latest_envelope(job.id),
+            versions=tuple(range(1, job.latest_result_version + 1)),
+            result=public_result(result, status=job.status) if result is not None else None,
         )
 
     @router.get("/healthz", response_model=HealthResponse, summary="Liveness")
@@ -266,7 +273,7 @@ def build_router() -> APIRouter:
             models=artifacts,
             database=database,
             webhook_enabled=settings.webhook_enabled,
-            schema_version=ResultEnvelope.model_fields["schema_version"].default,
+            schema_version=REQUESTED_SCHEMA_VERSION,
         )
 
     @router.get("/metrics", summary="Prometheus exposition")
@@ -427,33 +434,6 @@ class _TooLarge(PipelineError):
 
     code = "UPLOAD_TOO_LARGE"
     http_status = 413
-
-
-def _submission(status: str, envelope: ResultEnvelope) -> SubmissionResponse:
-    fields: dict[str, str] = {}
-    if envelope.document is not None:
-        groups = envelope.document.extracted_fields
-        reserved = set(groups)
-        for name, candidates in groups.items():
-            ordered = sorted(
-                candidates,
-                key=lambda candidate: (
-                    candidate.evidence.page_no,
-                    candidate.evidence.span.line_index,
-                    candidate.evidence.span.start,
-                ),
-            )
-            values = [candidate.value for candidate in ordered if candidate.value is not None]
-            if not values:
-                continue
-            fields[name] = values[0]
-            suffix = 2
-            for value in values[1:]:
-                while f"{name}_{suffix}" in reserved:
-                    suffix += 1
-                fields[f"{name}_{suffix}"] = value
-                suffix += 1
-    return SubmissionResponse(status=status, fields=fields)
 
 
 def model_artifact_report(settings: Settings) -> tuple[ModelArtifactReport, ...]:

@@ -372,13 +372,13 @@ def test_shared_script_only_calls_published_endpoints() -> None:
 
     assert "/v1/documents" in paths
     assert "/healthz" in paths
-    assert any(path.startswith("/v1/jobs/") for path in paths)
+    assert not any(path.startswith("/v1/jobs/") for path in paths)
     for path in paths:
         assert any(path.startswith(known) for known in PUBLISHED_PATHS), path
 
 
-def test_shared_script_renders_the_field_provenance_columns() -> None:
-    js = read("review_ui.js")
+def test_archived_review_renders_the_field_provenance() -> None:
+    js = read(REVIEW_PAGE_FILENAME)
     for column in (
         "value_en",
         "confidence",
@@ -390,13 +390,11 @@ def test_shared_script_renders_the_field_provenance_columns() -> None:
         assert column in js, column
 
 
-def test_shared_script_knows_flagged_fields_and_bounce_reasons() -> None:
+def test_shared_script_has_no_obsolete_browser_storage_handoff() -> None:
     js = read("review_ui.js")
-    assert "bounce_decision" in js
-    assert "quality_flags" in js
-    assert "quality_score" in js
-    assert "escalation_flag" in js
-    assert "complaint_summary" in js
+    assert "localStorage" not in js
+    assert "sessionStorage" not in js
+    assert "validator_passed" in js
 
 
 def test_shared_script_explains_the_file_protocol_trap() -> None:

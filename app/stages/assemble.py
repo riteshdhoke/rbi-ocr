@@ -76,6 +76,7 @@ from app.contracts.envelope import (
     SummarySpan,
 )
 from app.contracts.ocr import (
+    SUMMARY_FIELD_NAME,
     Confidence,
     LineIndex,
     OCRLine,
@@ -85,10 +86,18 @@ from app.contracts.ocr import (
     RawField,
     TextSpan,
 )
-from app.field_selection import EXTRACTION_REVISION, matches_field
+from app.contracts.requested import native_values
+from app.field_selection import (
+    EXTRACTION_REVISION,
+    canonical_field,
+    group_fields,
+    matches_field,
+    partition_fields,
+)
 from app.settings import Settings, get_settings
 from app.stages.s5_discover import add_discovered, discover_fields
 from app.stages.s5_slm import RejectedField, SLMPageResult, apply_grounding_gate
+from app.stages.s5_structured import clean_grounded_field
 from app.stages.s5_validators import ValidatorReport
 
 __all__ = [
@@ -105,11 +114,7 @@ __all__ = [
 
 _LOG = logging.getLogger(__name__)
 
-#: Warning prefix for a value the grounding gate refused.  Machine-readable so
-#: the review queue and the eval harness can count rejections without parsing
-#: prose (PRD P0-8 counts schema validity; this counts the gate).
 GROUNDING_WARNING_PREFIX: Final[str] = "grounding_rejected"
-
 
 # --------------------------------------------------------------------------- #
 # Inputs
@@ -369,6 +374,79 @@ def _field_rank(field: Field) -> tuple[float, int, int, int]:
 # --------------------------------------------------------------------------- #
 
 
+def _collect_fields(
+    pages: Sequence[OCRPage],
+    gate_results: Sequence[SLMPageResult],
+    *,
+    validator_report: ValidatorReport | None,
+    settings: Settings,
+    requested_fields: Sequence[str],
+) -> dict[str, Field]:
+    pages_by_no = {page.page_no: page for page in pages}
+    validator_fields = validator_report.fields() if validator_report is not None else {}
+    if not settings.EXTRACT_ALL_FIELDS:
+        slm_fields = merge_field_candidates(*(result.fields for result in gate_results))
+        return merge_field_candidates(validator_fields, slm_fields)
+
+    # Known validators remain preferred for their canonical keys; keep
+    # other occurrences instead of collapsing them to one winner.
+    fields = dict(validator_fields)
+    if validator_report is not None:
+        wants_neft = any(canonical_field(name) == "neft_utr_no" for name in requested_fields)
+        for hit in validator_report.hits:
+            add_discovered(fields, hit.field_name, hit.to_field())
+            if wants_neft and hit.field_name == "utr_rrn" and any(
+                check.passed and check.detail == "utr_neft_16" for check in hit.checks
+            ):
+                add_discovered(fields, "neft_utr_no", hit.to_field())
+    for result in gate_results:
+        if result.page_no not in pages_by_no:
+            continue
+        for name, candidate in result.fields.items():
+            for clean in clean_grounded_field(name, candidate, pages_by_no[result.page_no]):
+                add_discovered(fields, name, clean)
+    fields = discover_fields(
+        pages,
+        fields,
+        requested_fields=requested_fields,
+    )
+    if requested_fields:
+        fields = {
+            name: candidate for name, candidate in fields.items()
+            if any(matches_field(name, wanted) for wanted in requested_fields)
+        }
+    return fields
+
+
+def assemble_requested_values(
+    pages: Sequence[tuple[OCRPage, Mapping[str, RawField]]],
+    *,
+    requested_fields: Sequence[str],
+    validator_report: ValidatorReport,
+    settings: Settings,
+) -> dict[str, str | list[str]]:
+    """Ground and group requested values without building a review envelope."""
+    gate_results = [
+        apply_grounding_gate(raw, page, settings=settings) for page, raw in pages
+    ]
+    ocr_pages = [page for page, _ in pages]
+    fields = _collect_fields(
+        ocr_pages, gate_results, validator_report=validator_report,
+        settings=settings, requested_fields=requested_fields,
+    )
+    groups = group_fields(fields, requested_fields)
+    selected, _, _ = partition_fields(groups, requested_fields)
+    values = native_values(selected)
+    if SUMMARY_FIELD_NAME in requested_fields:
+        summary = build_complaint_summary(
+            [(result.page_no, result.summary_line_indices) for result in gate_results],
+            {page.page_no: page for page in ocr_pages},
+        )
+        if summary is not None:
+            values[SUMMARY_FIELD_NAME] = summary.text
+    return values
+
+
 def assemble_envelope(
     *,
     document_id: str,
@@ -409,7 +487,7 @@ def assemble_envelope(
             ``functools.partial(translate_fields, provider, src_language=...,
             mt_engine=...)``.  Kept as a callable so this module imports no
             provider and needs no MT engine to be tested.
-        processing: caller-supplied timings.  Page counters are **always**
+        processing: caller-supplied token usage. Page counters are **always**
             recomputed here so they cannot contradict the page records.
 
     Raises:
@@ -447,42 +525,20 @@ def assemble_envelope(
             len({item.page_no for item in rejections}),
         )
 
+    pages_by_no = {item.page_no: item.page for item in ordered}
     document: DocumentResult | None = None
     fields: dict[str, Field] = {}
     if decision.decision is not QualityVerdict.BOUNCE:
-        validator_fields = (
-            validator_report.fields() if validator_report is not None else {}
+        fields = _collect_fields(
+            [item.page for item in ordered if item.quality_verdict is not QualityVerdict.BOUNCE],
+            gate_results,
+            validator_report=validator_report,
+            settings=active,
+            requested_fields=requested_fields,
         )
-        slm_fields = merge_field_candidates(*(result.fields for result in gate_results))
-        fields = merge_field_candidates(validator_fields, slm_fields)
-        if active.EXTRACT_ALL_FIELDS:
-            # Known validators remain preferred for their canonical keys; keep
-            # other occurrences instead of collapsing them to one winner.
-            fields = dict(validator_fields)
-            if validator_report is not None:
-                for hit in validator_report.hits:
-                    add_discovered(fields, hit.field_name, hit.to_field())
-            for result in gate_results:
-                for name, candidate in result.fields.items():
-                    add_discovered(fields, name, candidate)
-            fields = discover_fields(
-                [
-                    item.page
-                    for item in ordered
-                    if item.quality_verdict is not QualityVerdict.BOUNCE
-                ],
-                fields,
-                requested_fields=requested_fields,
-            )
-        if requested_fields:
-            fields = {
-                name: candidate for name, candidate in fields.items()
-                if any(matches_field(name, wanted) for wanted in requested_fields)
-            }
         if translator is not None:
             fields = dict(translator(fields))
 
-        pages_by_no = {item.page_no: item.page for item in ordered}
         summary = build_complaint_summary(
             [
                 (result.page_no, result.summary_line_indices)
@@ -536,12 +592,7 @@ def assemble_envelope(
 
 
 def _warning_for(rejected: RejectedField) -> str:
-    """Machine-readable warning for one gate rejection.
-
-    The model's string is **not** included: it is unverified text that failed to
-    appear in the document, and the warning list is the one part of the envelope
-    a log aggregator is likely to print.
-    """
+    """Return a safe warning code for a value rejected by grounding."""
     return (
         f"{GROUNDING_WARNING_PREFIX}:page={rejected.page_no}"
         f":field={rejected.name}:reason={rejected.reason}"
@@ -578,11 +629,11 @@ def _document_class(
 def _processing_stats(
     given: ProcessingStats | None, pages: Sequence[PageResult]
 ) -> ProcessingStats:
-    """Counters recomputed from the page records; timings from the caller.
+    """Counters recomputed from the page records; token usage from the caller.
 
-    A caller may report how long the job took; it may not report how many pages
-    bounced, because the page records already say and two answers to one
-    question is one answer too many.
+    A caller may report token usage; it may not report page counts, because the
+    page records already say and two answers to one question is one answer too
+    many.
     """
     base = given.model_copy() if given is not None else ProcessingStats()
     base.pages_processed = len(pages)
@@ -590,15 +641,6 @@ def _processing_stats(
         1 for page in pages if page.quality_verdict is QualityVerdict.BOUNCE
     )
     base.pages_escalated = sum(1 for page in pages if page.escalated)
-    if (
-        base.duration_ms is None
-        and base.started_at is not None
-        and base.finished_at is not None
-    ):
-        base.duration_ms = max(
-            0.0,
-            (base.finished_at - base.started_at).total_seconds() * 1000.0,
-        )
     return base
 
 

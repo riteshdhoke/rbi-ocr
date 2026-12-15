@@ -12,9 +12,7 @@
   --accent-ink: #ffffff;
   --flag-bg: #fff5e6;
   --flag-line: #d2872b;
-  --bad-bg: #fdecec;
   --bad-line: #b5352a;
-  --ok-bg: #e9f6ee;
   --ok-line: #1d7a45;
   --code-bg: #eef0f4;
   --focus: #b8420f;
@@ -31,9 +29,7 @@
     --accent-ink: #10131a;
     --flag-bg: #392c17;
     --flag-line: #d2872b;
-    --bad-bg: #3a1e1c;
     --bad-line: #e07b6f;
-    --ok-bg: #16301f;
     --ok-line: #63c08c;
     --code-bg: #262a33;
     --focus: #ff9a63;
@@ -114,20 +110,6 @@ button[disabled] { opacity: 0.5; cursor: default; }
 
 :focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
 
-.banner {
-  border: 1px solid var(--line);
-  border-left-width: 6px;
-  border-radius: 5px;
-  padding: 0.7rem 0.9rem;
-  margin: 0 0 1rem;
-}
-
-.banner.ok { background: var(--ok-bg); border-left-color: var(--ok-line); }
-.banner.bounce { background: var(--bad-bg); border-left-color: var(--bad-line); }
-.banner.warn { background: var(--flag-bg); border-left-color: var(--flag-line); }
-.banner strong { display: block; font-size: 1rem; }
-.banner .code { font-family: Consolas, "Courier New", monospace; }
-
 .chips { display: flex; flex-wrap: wrap; gap: 0.35rem; margin: 0.35rem 0 0; padding: 0; list-style: none; }
 
 .chip {
@@ -140,7 +122,6 @@ button[disabled] { opacity: 0.5; cursor: default; }
 }
 
 .chip.flagged { background: var(--flag-bg); border-color: var(--flag-line); }
-.chip.bad { background: var(--bad-bg); border-color: var(--bad-line); }
 
 dl.kv { display: grid; grid-template-columns: max-content 1fr; gap: 0.2rem 0.9rem; margin: 0; }
 dl.kv dt { color: var(--muted); font-size: 0.8rem; }
@@ -149,8 +130,6 @@ dl.kv dd { margin: 0; font-family: Consolas, "Courier New", monospace; font-size
 table { border-collapse: collapse; width: 100%; font-size: 0.85rem; }
 th, td { text-align: left; vertical-align: top; padding: 0.4rem 0.5rem; border-bottom: 1px solid var(--line); }
 th { color: var(--muted); font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.05em; }
-tr.flagged { background: var(--flag-bg); }
-tr.flagged td:first-child { border-left: 4px solid var(--flag-line); }
 td.mono, .mono { font-family: Consolas, "Courier New", monospace; }
 .table-scroll { overflow-x: auto; }
 
@@ -158,18 +137,6 @@ td.mono, .mono { font-family: Consolas, "Courier New", monospace; }
 @media (max-width: 950px) { .grid-two { grid-template-columns: minmax(0, 1fr); } }
 
 canvas { max-width: 100%; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); }
-
-.page-card { border: 1px solid var(--line); border-radius: 5px; padding: 0.6rem 0.75rem; margin: 0 0 0.6rem; }
-.page-card h3 { margin: 0 0 0.3rem; font-size: 0.9rem; }
-
-.meter { height: 8px; background: var(--code-bg); border-radius: 999px; overflow: hidden; margin: 0.25rem 0; }
-.meter > span { display: block; height: 100%; background: var(--ok-line); }
-.meter.low > span { background: var(--bad-line); }
-.meter.mid > span { background: var(--flag-line); }
-
-ol.lines { margin: 0; padding-left: 1.6rem; font-size: 0.85rem; }
-ol.lines li { margin-bottom: 0.15rem; }
-ol.lines .loc { color: var(--muted); font-size: 0.75rem; font-family: Consolas, "Courier New", monospace; }
 
 .queue { list-style: none; margin: 0; padding: 0; max-height: 60vh; overflow-y: auto; }
 .queue li { border: 1px solid var(--line); border-left-width: 5px; border-radius: 4px; padding: 0.35rem 0.55rem; margin-bottom: 0.3rem; }
@@ -208,7 +175,3 @@ pre.raw {
 
 details > summary { cursor: pointer; color: var(--muted); font-size: 0.85rem; }
 .note { font-size: 0.8rem; color: var(--muted); }
-.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
-
-/* Preserve source line breaks in addresses and letter transcriptions. */
-.field-value { white-space: pre-wrap; overflow-wrap: anywhere; min-width: 12rem; max-width: 42rem; }

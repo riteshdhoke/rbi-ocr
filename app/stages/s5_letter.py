@@ -15,10 +15,8 @@ from app.contracts.envelope import Field
 from app.contracts.ocr import OCRLine, OCRPage, TextSpan
 from app.field_selection import matches_field
 from app.stages.s5_evidence import field_from_spans
+from app.stages.s5_structured import EMAIL
 
-_EMAIL = re.compile(
-    r"(?<![\w.+-])[\w.!#$%&'*+/=?^`{|}~-]+@[\w-]+(?:\.[\w-]+)+", re.UNICODE
-)
 _MOBILE = re.compile(
     r"^\s*(?:mobile|mob\.?|cell|phone)(?:\s*(?:no\.?|number))?"
     r"\s*[:.：-]?\s*(?P<value>(?:\+91[ -]?)?[6-9][0-9]{4}[ -]?[0-9]{5})(?![\w-])",
@@ -28,9 +26,19 @@ _GREETING = re.compile(
     r"^\s*(?:dear|hi|hello)\s+(?P<name>[^,!:;]+)[,!:]?\s*$", re.IGNORECASE
 )
 _CLOSING = re.compile(
-    r"^\s*(?:thanks(?:\s+again)?|thank you|sincerely|regards|best regards|kind regards|yours(?:\s+(?:sincerely|faithfully|truly))?)\s*[,!.]?\s*$",
+    r"^\s*(?:thanks(?:\s+again)?|thank you|sincerely|regards|best regards|kind regards|yours?(?:\s+(?:sincerely|faithfully|truly))?)\s*[,!.]?\s*$",
     re.IGNORECASE,
 )
+_SIGNED_CLOSING = re.compile(
+    r"^\s*yours?\s+(?:sincerely|faithfully|truly)\b"
+    r"\s*[,!.;:]?\s*(?P<signature>.*?)\s*$",
+    re.IGNORECASE,
+)
+_MD_AND_CO = re.compile(
+    r"\bm\.?\s*d\.?\s*(?:and|&)\s*co(?:mpany)?\b\.?(?!\.?\s*[:：])",
+    re.IGNORECASE,
+)
+_FIRM_PREFIX = re.compile(r"^\s*(?:for\s+)?$", re.IGNORECASE)
 _STREET = re.compile(
     r"\b\d{1,6}\w?\s+.{2,65}\b(?:ave(?:nue)?|street|st|road|rd|lane|ln|drive|dr|boulevard|blvd|way|sector)\b",
     re.IGNORECASE,
@@ -165,18 +173,14 @@ def discover_letter_fields(
             )
         if not want_email:
             continue
-        for match in _EMAIL.finditer(line.text):
-            # Sentence punctuation is outside the address, never an inferred fix.
-            end = match.end()
-            while end > match.start() and line.text[end - 1] in ".":
-                end -= 1
+        for match in EMAIL.finditer(line.text):
             add(
                 "email",
                 field_from_spans(
                     page,
                     [
                         TextSpan(
-                            line_index=line.line_index, start=match.start(), end=end
+                            line_index=line.line_index, start=match.start(), end=match.end()
                         )
                     ],
                     source="ocr_layout",
@@ -185,6 +189,16 @@ def discover_letter_fields(
     if wanted("postal_address"):
         for address in _address_blocks(page):
             add("postal_address", address)
+
+    if wanted("md_and_co"):
+        for line in page.lines:
+            if line.confidence < 0.85:
+                continue
+            for match in _MD_AND_CO.finditer(line.text):
+                add("md_and_co", field_from_spans(
+                    page, [TextSpan(line_index=line.line_index, start=match.start(), end=match.end())],
+                    source="ocr_layout",
+                ))
 
     sender_name = wanted("sender_name")
     sender_designation = wanted("sender_designation")
@@ -202,67 +216,82 @@ def discover_letter_fields(
         ),
         None,
     )
-    if greeting is None:
-        return fields
-    start, match = greeting
-    line = lines[start]
-    name = match.group("name").strip()
-    if recipient_name and _name(name):
-        name_start = line.text.find(name, match.start("name"))
-        add(
-            "recipient_name",
-            field_from_spans(
-                page,
-                [
-                    TextSpan(
-                        line_index=line.line_index,
-                        start=name_start,
-                        end=name_start + len(name),
-                    )
-                ],
-                source="ocr_layout",
-            ),
-        )
+    start = -1
+    if greeting is not None:
+        start, match = greeting
+        line = lines[start]
+        name = match.group("name").strip()
+        if recipient_name and _name(name):
+            name_start = line.text.find(name, match.start("name"))
+            add(
+                "recipient_name",
+                field_from_spans(
+                    page,
+                    [TextSpan(line_index=line.line_index, start=name_start, end=name_start + len(name))],
+                    source="ocr_layout",
+                ),
+            )
+
     closing = next(
         (
-            i
-            for i in range(start + 1, len(lines))
-            if _CLOSING.fullmatch(lines[i].text) and lines[i].confidence >= 0.85
+            i for i in range(start + 1, len(lines))
+            if lines[i].confidence >= 0.85
+            and (
+                _SIGNED_CLOSING.fullmatch(lines[i].text)
+                or (greeting is not None and _CLOSING.fullmatch(lines[i].text))
+            )
         ),
         None,
     )
     if closing is None:
         return fields
-    if (sender_name or sender_designation) and closing + 1 < len(lines):
-        signature = lines[closing + 1]
+    if sender_name or sender_designation:
         close = lines[closing]
         height = max(close.bbox[1::2]) - min(close.bbox[1::2])
-        if (
-            signature.confidence >= 0.85
-            and _name(signature.text)
-            and 0
-            <= min(signature.bbox[1::2]) - min(close.bbox[1::2])
-            <= max(120, height * 3)
-        ):
-            if sender_name:
-                add(
-                    "sender_name",
-                    field_from_spans(page, [_full(signature)], source="ocr_layout"),
+        signed_closing = _SIGNED_CLOSING.fullmatch(close.text)
+        signature_index = closing
+        signature_span = None
+        if signed_closing and signed_closing["signature"]:
+            left, right = signed_closing.span("signature")
+            signature_span = TextSpan(line_index=close.line_index, start=left, end=right)
+        elif closing + 1 < len(lines):
+            signature_index = closing + 1
+            next_line = lines[signature_index]
+            distance = min(next_line.bbox[1::2]) - min(close.bbox[1::2])
+            if next_line.confidence >= 0.85 and 0 <= distance <= max(120, height * 3):
+                signature_span = _full(next_line)
+
+        if signature_span is not None:
+            signature = lines[signature_index]
+            signature_text = signature.text[signature_span.start:signature_span.end]
+            firm = _MD_AND_CO.search(signature_text)
+            if firm and _FIRM_PREFIX.fullmatch(signature_text[:firm.start()]):
+                signature_span = TextSpan(
+                    line_index=signature.line_index,
+                    start=signature_span.start + firm.start(),
+                    end=signature_span.start + firm.end(),
                 )
-            if sender_designation and closing + 2 < len(lines):
-                role = lines[closing + 2]
-                if (
-                    role.confidence >= 0.85
-                    and len(role.text.split()) <= 10
-                    and _ROLE.search(role.text)
-                    and min(role.bbox[1::2]) - max(signature.bbox[1::2])
-                    <= max(80, height * 2)
-                ):
+                signature_text = firm[0]
+            if _name(signature_text) or _MD_AND_CO.fullmatch(signature_text):
+                if sender_name:
                     add(
-                        "sender_designation",
-                        field_from_spans(page, [_full(role)], source="ocr_layout"),
+                        "sender_name",
+                        field_from_spans(page, [signature_span], source="ocr_layout"),
                     )
-    if not letter_content:
+                if sender_designation and signature_index + 1 < len(lines):
+                    role = lines[signature_index + 1]
+                    if (
+                        role.confidence >= 0.85
+                        and len(role.text.split()) <= 10
+                        and _ROLE.search(role.text)
+                        and min(role.bbox[1::2]) - max(signature.bbox[1::2])
+                        <= max(80, height * 2)
+                    ):
+                        add(
+                            "sender_designation",
+                            field_from_spans(page, [_full(role)], source="ocr_layout"),
+                        )
+    if not letter_content or greeting is None:
         return fields
     height = statistics.median(
         max(item.bbox[1::2]) - min(item.bbox[1::2])
@@ -298,6 +327,8 @@ def conflicting_letter_role(name: str, value: str, page: OCRPage) -> bool:
         "sender_designation",
     }:
         return False
+    if role == "sender_name" and _CLOSING.fullmatch(value):
+        return True
     observed = discover_letter_fields(page)
     correct = observed.get(role)
     opposite_role = (

@@ -45,7 +45,7 @@ def _tokens(name: str) -> set[str]:
 
 
 # Version stored with results so a changed extractor does not serve stale values.
-EXTRACTION_REVISION = "requested-fields-only-v4"
+EXTRACTION_REVISION = "bank-identifier-validation-v7"
 
 # Semantic aliases identify a concept, not a list of allowed output fields.
 # Unknown/custom labels continue through the normal label-word matcher.
@@ -64,6 +64,8 @@ _ALIASES = {
         "signatory_name",
         "author",
         "signed_by",
+        "your_sincerely",
+        "yours_sincerely",
     ),
     "recipient_designation": (
         "recipient_designation",
@@ -76,6 +78,10 @@ _ALIASES = {
         "signatory_designation",
         "designation_of_sender",
         "sender_title",
+    ),
+    "case_id": (
+        "case_id", "case_identifier", "case_number", "case_no",
+        "complaint_case_id", "complaint_case_number", "complaint_case_no", "rbi_case_id",
     ),
     "mobile": ("mobile", "mobile_number", "mobile_no", "phone_number", "phone_no"),
     "email": ("email", "email_id", "email_address", "e_mail", "e_mail_id"),
@@ -94,9 +100,36 @@ _ALIASES = {
         "content",
         "message",
     ),
-    "account_number": ("account_number", "account_no", "a_c_number", "a_c_no"),
-    "transaction_reference": ("transaction_reference", "utr_rrn", "utr", "rrn"),
+    "account_number": (
+        "account_number", "account", "account_no", "acct_no", "acct_number",
+        "a_c_number", "a_c_no", "a_c", "bank_account_number", "bank_account_no",
+    ),
+    "ifsc_code": ("ifsc_code", "ifsc", "branch_ifsc", "branch_ifsc_code"),
+    "transaction_reference": (
+        "transaction_reference", "utr_rrn", "utr", "utr_no", "utr_number", "rrn",
+    ),
+    "neft_utr_no": (
+        "neft_utr_no", "neft_utr_number", "neft_utr",
+        "neft_reference_no", "neft_reference_number",
+    ),
+    "timestamp": (
+        "timestamp", "time_stamp", "date_time", "transaction_timestamp",
+        "transaction_date_time", "txn_date_time", "date_and_time_of_transaction",
+        "time", "transaction_time", "txn_time",
+    ),
+    "subject": ("subject", "sub", "re", "letter_subject", "email_subject"),
+    "amount": ("amount", "transaction_amount", "amount_in_dispute"),
+    "complaint_date": ("complaint_date", "date_of_complaint"),
+    "transaction_date": ("transaction_date", "date_of_transaction", "txn_date", "value_date"),
+    "md_and_co": ("md_and_co", "md_co", "m_d_co", "m_d_and_co", "md_and_company", "m_d_and_company"),
 }
+
+
+_OCCURRENCE_SUFFIX = re.compile(r"_(?:[2-9]|[1-9][0-9]+)$")
+
+
+def occurrence_base(name: str) -> str:
+    return _OCCURRENCE_SUFFIX.sub("", name)
 
 
 def canonical_field(name: str) -> str:
@@ -104,10 +137,10 @@ def canonical_field(name: str) -> str:
     # Natural questions are hints about a field, never executable instructions.
     label = re.sub(r"^(?:what_is|what_are|find|extract|give_me)_", "", label)
     tokens = _tokens(label)
+    base = occurrence_base(label)
     for canonical, aliases in _ALIASES.items():
         if any(tokens == _tokens(alias) for alias in aliases):
             return canonical
-        base = re.sub(r"_(?:[2-9]|[1-9][0-9]{1,2})$", "", label)
         if base != label and any(_tokens(base) == _tokens(alias) for alias in aliases):
             return canonical
     return "_".join(sorted(tokens))
@@ -121,14 +154,47 @@ def matches_field(candidate: str, requested: str) -> bool:
     )
     if candidate_family == requested_family:
         return True
+    if candidate_family == "neft_utr_no" and requested_family == "transaction_reference":
+        return True
     if candidate_family in _ALIASES and requested_family in _ALIASES:
         return False  # Email addresses and postal addresses are distinct concepts.
     tokens = _tokens(wanted)
     return bool(tokens and tokens <= _tokens(candidate))
 
 
+def group_fields(
+    fields: Mapping[str, Field | list[Field]],
+    requested: Sequence[str],
+) -> dict[str, list[Field]]:
+    """Group discoveries and accept numbered keys from older results."""
+    groups: dict[str, dict[str | None, Field]] = {}
+    family_names: dict[str, str] = {}
+    for name, entries in fields.items():
+        family = canonical_field(name)
+        base = occurrence_base(name)
+        if name not in requested:
+            if base != name and base in fields and int(name[len(base) + 1:]) <= len(fields):
+                name = base
+            if family in _ALIASES and name not in requested:
+                name = family if family in fields else family_names.setdefault(family, name)
+        group = groups.setdefault(name, {})
+        for field in entries if isinstance(entries, list) else [entries]:
+            previous = group.get(field.value)
+            if previous is None or (
+                field.validator_passed is True,
+                field.validator_passed is not None,
+                field.confidence,
+            ) > (
+                previous.validator_passed is True,
+                previous.validator_passed is not None,
+                previous.confidence,
+            ):
+                group[field.value] = field
+    return {name: list(values.values()) for name, values in groups.items()}
+
+
 def partition_fields(
-    fields: Mapping[str, Field],
+    fields: Mapping[str, Field | list[Field]],
     requested: Sequence[str],
 ) -> tuple[dict[str, list[Field]], dict[str, Field], tuple[str, ...]]:
     """Return requested matches, remaining discoveries and explicitly missing names.
@@ -139,12 +205,33 @@ def partition_fields(
     """
     extracted: dict[str, list[Field]] = {}
     matched = set()
+    entries = [
+        (name, field)
+        for name, values in fields.items()
+        for field in (values if isinstance(values, list) else [values])
+    ]
     for wanted in requested:
         candidates = [
             (name, field)
-            for name, field in fields.items()
+            for name, field in entries
             if matches_field(name, wanted)
         ]
+        if wanted in {"date", "dated"}:
+            labeled = [
+                field for name, field in candidates if occurrence_base(name) == wanted
+            ]
+            if labeled:
+                explicit = {
+                    (field.evidence.page_no, field.evidence.span)
+                    for field in labeled if field.source == "ocr_label"
+                } or {(field.evidence.page_no, field.evidence.span) for field in labeled}
+                candidates = [
+                    (name, field) for name, field in entries
+                    if (field.evidence.page_no, field.evidence.span) in explicit
+                    and canonical_field(occurrence_base(name)) in {
+                        wanted, "complaint_date", "transaction_date",
+                    }
+                ]
         # A broad request such as 'name' must not arbitrarily select a bank,
         # recipient or sender. Distinct occurrences within one concept remain.
         if (
@@ -157,6 +244,7 @@ def partition_fields(
         candidates.sort(
             key=lambda item: (
                 item[1].validator_passed is not True,
+                item[1].validator_passed is None,
                 -item[1].confidence,
                 item[1].evidence.page_no,
                 item[1].evidence.span.line_index,
@@ -173,12 +261,12 @@ def partition_fields(
     other: dict[str, Field] = {}
     seen_other = set()
     for name, field in sorted(
-        fields.items(),
+        entries,
         key=lambda item: (item[1].validator_passed is not True, -item[1].confidence),
     ):
         identity = (canonical_field(name), field.value)
         if name not in matched and identity not in seen_other:
-            other[name] = field
+            other.setdefault(name, field)
             seen_other.add(identity)
     missing = tuple(name for name, values in extracted.items() if not values)
     return extracted, other, missing

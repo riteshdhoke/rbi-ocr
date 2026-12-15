@@ -43,8 +43,8 @@ escalation, the validators decide validity, and ``assemble`` decides the shape.
 
 **Two-stage delivery** (BUILD-BRIEF sec. 5).  When any page escalates, the
 document is assembled twice: ``result_version=1, is_final=false`` at Tier-1
-quality with an ``escalation_pending`` warning naming each page, then Tier 2
-runs and the document is re-assembled as ``result_version=2, is_final=true``.
+quality, then Tier 2 runs and the document is re-assembled as
+``result_version=2, is_final=true``.
 Version 2 is a *re-assembly*, never a patch of version 1 — the validators and
 the SLM see the merged text, because Tier 2 exists precisely to change what the
 page says.  ``on_envelope`` fires once per version and is what the webhook
@@ -81,12 +81,12 @@ import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
-from datetime import datetime
 from pathlib import Path
 from typing import Final
 
 from prometheus_client import Counter, Histogram
 
+from app import field_selection
 from app.contracts.envelope import (
     BounceDecision,
     BounceReason,
@@ -110,7 +110,8 @@ from app.contracts.ocr import (
     PageClassLabel,
     RawField,
 )
-from app.field_selection import matches_field
+from app.contracts.requested import PublishedResult, RequestedResult
+from app.field_selection import canonical_field, matches_field, parse_requested_fields
 from app.providers.base import JobBudget, ModelProvider, PageImage, use_job_budget
 from app.providers.factory import require_synthetic_corpus_file
 from app.providers.local import UNDETERMINED_SCRIPT
@@ -118,8 +119,8 @@ from app.settings import Settings, get_settings
 from app.stages.assemble import (
     PageAssembly,
     assemble_envelope,
+    assemble_requested_values,
     derive_language_summary,
-    utc_now,
 )
 from app.stages.s1_ingest import IngestResult, RasterPage, Scanner, ingest
 from app.stages.s1b_bypass import BypassResult, BypassVerdict, bypass_document
@@ -141,6 +142,7 @@ from app.stages.s4_router import (
 from app.stages.s4b_vlm import Tier2Result, apply_tier2, escalate_page
 from app.stages.s4c_handwriting import extract_handwritten_page
 from app.stages.s5_slm import build_extraction_contexts, extract_pages
+from app.stages.s5_structured import has_unreadable_case_id, unreadable_case_value
 from app.stages.s5_validators import (
     VALIDATOR_FIELD_NAMES,
     BankTable,
@@ -170,17 +172,8 @@ __all__ = [
 
 _LOG = logging.getLogger(__name__)
 
-#: Machine-readable warning naming a page whose Tier-2 result has not landed
-#: yet.  ``is_final=false`` says *that* something is pending; this says *which*,
-#: so a consumer acting on version 1 knows which fields may still move.
 ESCALATION_PENDING_PREFIX: Final[str] = "escalation_pending"
-
-#: Warning prefix for an SLM that could not be reached.  The document still
-#: ships: validators own every identifier and amount (invariant 7), so an
-#: unavailable SLM costs the free-text fields and nothing else.
 SLM_UNAVAILABLE_PREFIX: Final[str] = "slm_unavailable"
-
-#: Warning prefix for a Tier-2 attempt that did not produce usable lines.
 TIER2_FAILED_PREFIX: Final[str] = "tier2_failed"
 
 #: Repairs that move pixels.  A page that had one cannot reuse the PDF text
@@ -344,7 +337,7 @@ class PipelineResult:
     per element and only the last is ``is_final``.
     """
 
-    envelopes: tuple[ResultEnvelope, ...]
+    envelopes: tuple[PublishedResult, ...]
     ingest: IngestResult | None = None
     pages: tuple[PageOutcome, ...] = ()
 
@@ -353,12 +346,12 @@ class PipelineResult:
             raise ValueError("a pipeline run always publishes at least one envelope")
 
     @property
-    def fast_path(self) -> ResultEnvelope:
+    def fast_path(self) -> PublishedResult:
         """The first envelope published (``result_version=1``)."""
         return self.envelopes[0]
 
     @property
-    def final(self) -> ResultEnvelope:
+    def final(self) -> PublishedResult:
         """The last envelope published; always ``is_final=True``."""
         return self.envelopes[-1]
 
@@ -376,10 +369,8 @@ class PipelineResult:
 class _Timings:
     """Wall clock per stage, aggregated and per page.
 
-    ``ProcessingStats.stage_timings_ms`` is one flat mapping, so the key carries
-    the structure: ``"s4_ocr"`` is the document total and ``"s4_ocr:p3"`` is
-    page 3's share.  The eval harness wants both — the total to compare
-    documents, the per-page split to find the page that cost the p95.
+    Stage timings stay inside the pipeline for metrics and evaluation; they are
+    not part of the published result.
     """
 
     __slots__ = ("_totals",)
@@ -422,8 +413,8 @@ def run(
     provider: ModelProvider,
     settings: Settings | None = None,
     **kwargs: object,
-) -> ResultEnvelope:
-    """Process one document and return its **final** envelope.
+) -> PublishedResult:
+    """Process one document and return its final result.
 
     The convenience form of :func:`run_document` for callers that do not care
     about two-stage delivery.  Every keyword :func:`run_document` accepts is
@@ -445,12 +436,13 @@ def run_document(
     job_id: str | None = None,
     filename: str | None = None,
     synthetic_declared: bool | None = None,
-    on_envelope: Callable[[ResultEnvelope], None] | None = None,
+    on_envelope: Callable[[PublishedResult], None] | None = None,
     ifsc_master: IFSCMaster | None = None,
     scanner: Scanner | None = None,
     strict_rejections: bool = False,
     requested_fields: Sequence[str] = (),
     starting_result_version: int = 1,
+    compact: bool = False,
 ) -> PipelineResult:
     """Process one document, publishing one envelope per ``result_version``.
 
@@ -476,6 +468,7 @@ def run_document(
         requested_fields: field names to extract when a list is supplied.
         starting_result_version: next append-only version when re-extracting
             an existing job; defaults to 1 for a new document.
+        compact: publish only requested values and job version metadata.
 
     Returns:
         A :class:`PipelineResult` whose ``envelopes`` are in publication order.
@@ -488,32 +481,53 @@ def run_document(
         ProviderError: a model failure the stage that raised it chose not to
             absorb (the SLM and Tier 2 are absorbed; OCR and MT are not).
     """
-    from app.field_selection import parse_requested_fields
-
     requested_fields = parse_requested_fields(requested_fields)
+    if compact and not requested_fields:
+        raise ValueError("Compact extraction requires at least one requested field.")
     if starting_result_version < 1:
         raise ValueError("starting_result_version must be positive")
     active = settings if settings is not None else get_settings()
     if requested_fields:
         active = active.model_copy(update={"EXTRACT_ALL_FIELDS": True})
-    started_at = utc_now()
     wall_start = time.perf_counter()
     timings = _Timings()
-    published: list[ResultEnvelope] = []
+    published: list[PublishedResult] = []
 
-    def publish(envelope: ResultEnvelope) -> None:
-        # Re-extractions append to the same job without replacing old evidence.
-        envelope = ResultEnvelope.model_validate(
-            {
-                **envelope.model_dump(),
-                "result_version": envelope.result_version + starting_result_version - 1,
-                "requested_fields": requested_fields,
-            }
+    def compact_result(
+        status: str, fields: dict[str, str | list[str]], *, is_final: bool,
+    ) -> RequestedResult:
+        return RequestedResult(
+            document_id=document_id,
+            job_id=job_id,
+            requested_fields=tuple(requested_fields),
+            extraction_revision=field_selection.EXTRACTION_REVISION,
+            result_version=starting_result_version + len(published),
+            is_final=is_final,
+            status=status,
+            fields=fields,
         )
-        published.append(envelope)
-        _VERSIONS.labels(version=str(envelope.result_version)).inc()
+
+    def publish(result: PublishedResult) -> None:
+        if isinstance(result, ResultEnvelope):
+            # Re-extractions append to the same job without replacing old evidence.
+            result = ResultEnvelope.model_validate({
+                **result.model_dump(),
+                "result_version": starting_result_version + len(published),
+                "requested_fields": requested_fields,
+            })
+        published.append(result)
+        _VERSIONS.labels(version=str(result.result_version)).inc()
         if on_envelope is not None:
-            on_envelope(envelope)
+            on_envelope(result)
+
+    def publish_bounce(decision: BounceDecision, pages: Sequence[PageOutcome] = ()) -> None:
+        if compact:
+            publish(compact_result("bounced", {}, is_final=True))
+        else:
+            publish(_bounce_envelope(
+                document_id=document_id, job_id=job_id, settings=active,
+                decision=decision, pages=pages,
+            ))
 
     with timings.stage("s0_read"):
         data, resolved_name = _read_source(source, active, filename, synthetic_declared)
@@ -528,17 +542,7 @@ def run_document(
         if strict_rejections:
             raise
         _DOCUMENTS.labels(outcome="rejected").inc()
-        envelope = _bounce_envelope(
-            document_id=document_id,
-            job_id=job_id,
-            settings=active,
-            decision=BounceDecision.from_rejection(
-                rejection.reason, detail=rejection.message
-            ),
-            started_at=started_at,
-            timings=timings,
-        )
-        publish(envelope)
+        publish_bounce(BounceDecision.from_rejection(rejection.reason, detail=rejection.message))
         _DURATION.observe(time.perf_counter() - wall_start)
         return PipelineResult(envelopes=tuple(published))
 
@@ -562,29 +566,34 @@ def run_document(
             settings=active,
             timings=timings,
             budget=budget,
+            include_metadata=not compact,
         )
         for raster in ingested.pages
     ]
 
     if outcomes and all(outcome.bounced for outcome in outcomes):
         _DOCUMENTS.labels(outcome="bounced").inc()
-        envelope = _bounce_envelope(
-            document_id=document_id,
-            job_id=job_id,
-            settings=active,
-            decision=_document_bounce_decision(outcomes),
-            started_at=started_at,
-            timings=timings,
-            pages=outcomes,
-        )
-        publish(envelope)
+        publish_bounce(_document_bounce_decision(outcomes), outcomes)
         _DURATION.observe(time.perf_counter() - wall_start)
         return PipelineResult(
-            envelopes=tuple(published), ingest=ingested, pages=tuple(outcomes)
+            envelopes=tuple(published),
+            ingest=None if compact else ingested,
+            pages=() if compact else tuple(outcomes),
         )
 
-    master = ifsc_master if ifsc_master is not None else _load_ifsc_master(active)
-    bank_table = _load_bank_table(active)
+    laptop = active.PROVIDER_PROFILE.value == "laptop"
+    selected = _validator_names(requested_fields if compact or not laptop else ())
+    if compact and laptop:
+        # The hosted text model still receives masking for financial identifiers,
+        # amounts and dates even when those values are outside the request.
+        selected = tuple(
+            name for name in VALIDATOR_FIELD_NAMES
+            if name != "bank_name" or name in (selected or ())
+        )
+    master = ifsc_master
+    if master is None and (not compact or "ifsc_code" in (selected or ())):
+        master = _load_ifsc_master(active)
+    bank_table = _load_bank_table(active) if not compact or "bank_name" in (selected or ()) else None
     warnings = [
         f"handwriting_vlm_failed:page={outcome.page_no}:"
         f"reason={outcome.handwriting_vlm.error_code or outcome.handwriting_vlm.outcome.value}"
@@ -592,11 +601,34 @@ def run_document(
         if outcome.handwriting_vlm is not None and not outcome.handwriting_vlm.succeeded
     ]
 
+    def publish_fields(*, is_final: bool, pending_warnings: Sequence[str] = ()) -> None:
+        if compact:
+            with timings.stage("assemble"):
+                values = assemble_requested_values(
+                    [(outcome.page, outcome.raw_fields) for outcome in outcomes if not outcome.bounced],
+                    requested_fields=requested_fields, validator_report=report, settings=active,
+                )
+            publish(compact_result("completed" if is_final else "running", values, is_final=is_final))
+        else:
+            publish(_assemble(
+                outcomes,
+                document_id=document_id,
+                job_id=job_id,
+                settings=active,
+                provider=provider,
+                report=report,
+                result_version=len(published) + 1,
+                requested_fields=requested_fields,
+                is_final=is_final,
+                timings=timings,
+                budget=budget,
+                warnings=[*warnings, *pending_warnings],
+            ))
+
     report = _run_validators(
         outcomes, master=master, bank_table=bank_table, timings=timings,
-        requested_fields=requested_fields if active.PROVIDER_PROFILE.value != "laptop" else (),
+        selected=selected,
     )
-    _route_pages(outcomes, document_id=document_id, report=report, settings=active)
     _extract_fields(
         outcomes,
         provider=provider,
@@ -609,27 +641,16 @@ def run_document(
         requested_fields=requested_fields,
     )
 
-    pending = [outcome.page_no for outcome in outcomes if _awaits_tier2(outcome)]
-    version = 1
-    envelope = _assemble(
-        outcomes,
-        document_id=document_id,
-        job_id=job_id,
-        settings=active,
-        provider=provider,
-        report=report,
-        result_version=version,
-        requested_fields=requested_fields,
-        is_final=not pending,
-        started_at=started_at,
-        timings=timings,
-        budget=budget,
-        warnings=[
-            *warnings,
-            *(f"{ESCALATION_PENDING_PREFIX}:page={page_no}" for page_no in pending),
-        ],
+    _route_pages(
+        outcomes, document_id=document_id, report=report, settings=active,
+        shadow_rate=0.0 if compact else None,
+        check_case_ids=not compact or any(matches_field("case_id", name) for name in requested_fields),
     )
-    publish(envelope)
+    pending = [outcome.page_no for outcome in outcomes if _awaits_tier2(outcome)]
+    publish_fields(
+        is_final=not pending,
+        pending_warnings=[f"{ESCALATION_PENDING_PREFIX}:page={page_no}" for page_no in pending],
+    )
 
     if pending:
         _run_tier2(
@@ -640,10 +661,11 @@ def run_document(
             timings=timings,
             warnings=warnings,
             budget=budget,
+            include_metadata=not compact,
         )
         report = _run_validators(
             outcomes, master=master, bank_table=bank_table, timings=timings,
-            requested_fields=requested_fields if active.PROVIDER_PROFILE.value != "laptop" else (),
+            selected=selected,
         )
         _extract_fields(
             outcomes,
@@ -657,23 +679,7 @@ def run_document(
             requested_fields=requested_fields,
             only_pages={outcome.page_no for outcome in outcomes if outcome.escalated},
         )
-        version += 1
-        envelope = _assemble(
-            outcomes,
-            document_id=document_id,
-            job_id=job_id,
-            settings=active,
-            provider=provider,
-            report=report,
-            result_version=version,
-            requested_fields=requested_fields,
-            is_final=True,
-            started_at=started_at,
-            timings=timings,
-            budget=budget,
-            warnings=warnings,
-        )
-        publish(envelope)
+        publish_fields(is_final=True)
 
     _DOCUMENTS.labels(outcome="processed").inc()
     _DURATION.observe(time.perf_counter() - wall_start)
@@ -684,7 +690,9 @@ def run_document(
         sum(1 for outcome in outcomes if outcome.escalated),
     )
     return PipelineResult(
-        envelopes=tuple(published), ingest=ingested, pages=tuple(outcomes)
+        envelopes=tuple(published),
+        ingest=None if compact else ingested,
+        pages=() if compact else tuple(outcomes),
     )
 
 
@@ -840,6 +848,7 @@ def _process_page(
     settings: Settings,
     timings: _Timings,
     budget: JobBudget,
+    include_metadata: bool = True,
 ) -> PageOutcome:
     """Quality, recognition, LID and classification for one page."""
     page_no = raster.page_no
@@ -923,17 +932,19 @@ def _process_page(
                 dpi_estimate=raster.dpi,
             )
         page = tier1.page
-    if page.lines:
+    if include_metadata and page.lines:
         with timings.stage("s2b_lid", page_no):
             lid = identify_line_languages(
                 page.lines, provider=provider, settings=settings
             )
         page = page.model_copy(update={"lines": list(lid.lines)})
 
-    with timings.stage("s3_classify", page_no):
-        classification = classify_page(
-            image, lines=page.lines, provider=provider, settings=settings
-        )
+    classification = None
+    if include_metadata:
+        with timings.stage("s3_classify", page_no):
+            classification = classify_page(
+                image, lines=page.lines, provider=provider, settings=settings
+            )
 
     outcome = PageOutcome(
         page_no=page_no,
@@ -943,7 +954,7 @@ def _process_page(
         quality_verdict=assessment.verdict,
         repairs_applied=repairs,
         image=image,
-        page_class=classification.page_class,
+        page_class=classification.page_class if classification is not None else None,
         classification=classification,
         tier1=tier1,
         handwriting_vlm=handwriting_vlm,
@@ -1042,26 +1053,35 @@ def _structural_anomalies(
 # --------------------------------------------------------------------------- #
 
 
+def _validator_names(requested_fields: Sequence[str]) -> tuple[str, ...] | None:
+    if not requested_fields:
+        return None
+    names = {
+        "date": ("date", "dated", "complaint_date", "transaction_date"),
+        "utr_rrn": ("utr_rrn", "neft_utr_no"),
+    }
+    return tuple(
+        name for name in VALIDATOR_FIELD_NAMES
+        if any(
+            matches_field(candidate, wanted)
+            for candidate in names.get(name, (name,))
+            for wanted in requested_fields
+        )
+    )
+
+
 def _run_validators(
     outcomes: Sequence[PageOutcome],
     *,
-    master: IFSCMaster,
-    bank_table: BankTable,
+    master: IFSCMaster | None,
+    bank_table: BankTable | None,
     timings: _Timings,
-    requested_fields: Sequence[str] = (),
+    selected: Sequence[str] | None,
 ) -> ValidatorReport:
     """Deterministic extraction over every non-bounced page, in one pool."""
+    if selected == ():
+        return ValidatorReport()
     pages = [outcome.page for outcome in outcomes if not outcome.bounced]
-    selected = None
-    if requested_fields:
-        selected = [
-            name for name in VALIDATOR_FIELD_NAMES
-            if any(
-                matches_field(candidate, wanted)
-                for candidate in (("complaint_date", "transaction_date") if name == "date" else (name,))
-                for wanted in requested_fields
-            )
-        ]
     with timings.stage("s5_validators"):
         return run_validators(pages, ifsc_master=master, bank_table=bank_table, validators=selected)
 
@@ -1077,6 +1097,8 @@ def _route_pages(
     document_id: str,
     report: ValidatorReport,
     settings: Settings,
+    shadow_rate: float | None = None,
+    check_case_ids: bool = True,
 ) -> None:
     """Decide escalation and shadow sampling for every non-bounced page."""
     for outcome in outcomes:
@@ -1088,6 +1110,17 @@ def _route_pages(
             if not hit.validator_passed
         )
         tier1 = outcome.tier1
+        unreadable_case = check_case_ids and any(
+            has_unreadable_case_id(line.text) for line in outcome.lines
+        )
+        if check_case_ids and not unreadable_case:
+            unreadable_case = any(
+                canonical_field(name) == "case_id"
+                and raw.value
+                and unreadable_case_value(raw.value)
+                and any(raw.value in line.text for line in outcome.lines)
+                for name, raw in outcome.raw_fields.items()
+            )
         signals = EscalationSignals(
             validator_failures=len(failures),
             validator_failed_fields=failures,
@@ -1097,12 +1130,14 @@ def _route_pages(
             script_disagreement=bool(tier1 and tier1.script_disagreement),
             quality_score_low=_quality_low(outcome),
             quality_score=outcome.quality_score,
+            forced=unreadable_case,
         )
         decision = route(
             signals,
             doc_id=document_id,
             page_no=outcome.page_no,
             settings=settings,
+            shadow_rate=shadow_rate,
         )
         outcome.escalation = decision
         outcome.shadow_sampled = decision.shadow_sampled
@@ -1138,6 +1173,7 @@ def _run_tier2(
     timings: _Timings,
     warnings: list[str],
     budget: JobBudget,
+    include_metadata: bool = True,
 ) -> None:
     """Escalate every page the router selected, then re-label its lines.
 
@@ -1189,7 +1225,7 @@ def _run_tier2(
             continue
         outcome.page = apply_tier2(outcome.page, result)
         outcome.escalated = True
-        if outcome.page.lines:
+        if include_metadata and outcome.page.lines:
             with timings.stage("s2b_lid", outcome.page_no):
                 lid = identify_line_languages(outcome.page.lines, provider=provider)
             outcome.page = outcome.page.model_copy(update={"lines": list(lid.lines)})
@@ -1218,7 +1254,7 @@ def _extract_fields(
     A provider error here costs the free-text fields and nothing else:
     identifiers, amounts and dates are the validators' by invariant 7, and they
     are already extracted.  The failure is recorded as a machine-readable
-    warning so the rate is measurable rather than invisible.
+    warning so the outage can be measured.
 
     ``only_pages`` restricts the re-run after Tier 2 to the pages whose text
     actually changed; the others keep the raw fields the fast path produced.
@@ -1315,14 +1351,12 @@ def _assemble(
     report: ValidatorReport,
     result_version: int,
     is_final: bool,
-    started_at: datetime,
     timings: _Timings,
     budget: JobBudget,
     warnings: Sequence[str],
     requested_fields: Sequence[str] = (),
 ) -> ResultEnvelope:
     """Build one published envelope from the current state of every page."""
-    finished_at = utc_now()
     document_summary = derive_language_summary(
         [line for outcome in outcomes for line in outcome.page.lines],
         code_mix_threshold=settings.CODE_MIX_THRESHOLD,
@@ -1342,12 +1376,7 @@ def _assemble(
             job_id=job_id,
             result_version=result_version,
             is_final=is_final,
-            processing=ProcessingStats(
-                started_at=started_at,
-                finished_at=finished_at,
-                tokens_used=budget.used,
-                stage_timings_ms=timings.snapshot(),
-            ),
+            processing=ProcessingStats(tokens_used=budget.used),
             warnings=tuple(warnings),
             requested_fields=requested_fields,
             settings=settings,
@@ -1424,8 +1453,6 @@ def _bounce_envelope(
     job_id: str | None,
     settings: Settings,
     decision: BounceDecision,
-    started_at: datetime,
-    timings: _Timings,
     pages: Sequence[PageOutcome] = (),
 ) -> ResultEnvelope:
     """A final, document-less envelope carrying the machine-readable reason."""
@@ -1437,10 +1464,5 @@ def _bounce_envelope(
         job_id=job_id,
         result_version=1,
         is_final=True,
-        processing=ProcessingStats(
-            started_at=started_at,
-            finished_at=utc_now(),
-            stage_timings_ms=timings.snapshot(),
-        ),
         settings=settings,
     )

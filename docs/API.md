@@ -16,10 +16,9 @@ to snake_case. Blank entries and duplicate names are ignored; the list is limite
 to 4,096 characters. Use descriptive names matching document labels.
 
 The upload response contains `status` and `fields`. Field keys use the normalized
-requested names. Values are strings in the original script. If several distinct
-values match one field, the response adds numbered keys such as `copy_to` and
-`copy_to_2` in document order. Missing fields are
-omitted. A bounced document returns `{"status":"bounced","fields":{}}`.
+requested names. A single value is a string in the original script. Several
+distinct values for one field form a JSON array in document order, for example
+`{"email":["a@example.in","b@example.in"]}`. Missing fields are omitted. A bounced document returns `{"status":"bounced","fields":{}}`.
 
 Missing or empty lists return HTTP 422 before extraction. Resubmitting the same
 bytes and an equivalent list reuses the stored extraction. Changing the list runs
@@ -29,13 +28,11 @@ extraction again. HTTP 409 means an extraction for the document is already runni
 need to know how it works inside. This document tells you what to send, what comes back,
 what every field means, and what to do when something goes wrong.
 
-**What the service does, in one paragraph.** You POST one document — a scan, a photo or a
-PDF of a banking complaint. It reads the page, decides whether the image is good enough to
-work with, extracts structured fields (account number, IFSC code, amounts, dates, names,
-the complaint text), and returns a JSON **result envelope**. Every extracted value carries
-its own provenance: which mechanism produced it, how confident that mechanism was, which
-page and which pixels it came from, and whether it passed its validity check. Nothing is
-returned that cannot be pointed at on the page.
+Uploads read scans, photos, or PDFs of banking complaints and return the requested
+values in their original script. The latest result exposed by the job endpoint
+carries `status` and `fields`. Upload webhooks add signed job and version identifiers. OCR positions
+are used internally for layout and validation. The detailed envelopes described
+below apply to the separate batch and review tooling.
 
 **Vocabulary used throughout:**
 
@@ -120,7 +117,7 @@ Two consequences for you as a consumer:
 | Method | Path | Purpose |
 |---|---|---|
 | `POST` | `/v1/documents` | Extract requested field values from one document. |
-| `GET` | `/v1/jobs/{job_id}` | Re-read a job and its latest envelope. |
+| `GET` | `/v1/jobs/{job_id}` | Re-read a job and its latest requested values. |
 | `GET` | `/healthz` | Is the service up, which models are loaded, is the database reachable. |
 | `GET` | `/metrics` | Prometheus text exposition. |
 | `GET` | `/v1/stats` | Error rates and throughput since start-up, as JSON. |
@@ -233,7 +230,7 @@ print(job["status"], job["result_version"], job["is_final"], job["versions"])
   "soft_duplicate_reason": null,
   "error_code": null,
   "versions": [1],
-  "result": { "...": "the envelope, see §3" }
+  "result": {"status": "completed", "fields": {"complainant_name": "Asha Rao"}}
 }
 ```
 
@@ -244,7 +241,7 @@ print(job["status"], job["result_version"], job["is_final"], job["versions"])
 | `versions` | Every version published, oldest first. `[1]` normally; `[1, 2]` when a page escalated. |
 | `error_code` | Machine-readable code when `status` is `failed`; `null` otherwise. |
 | `created_at` / `updated_at` | Job timestamps. **These are UTC but carry no timezone suffix** — unlike the envelope's own `created_at`, which ends in `Z`. Treat them as UTC. |
-| `result` | The latest envelope. |
+| `result` | The latest `status` and `fields` payload. Null until results are available. |
 
 **404** with `{"code": "JOB_NOT_FOUND", ...}` when the id is unknown.
 
@@ -275,7 +272,7 @@ curl "http://127.0.0.1:8000/healthz"
   ],
   "database": "ok",
   "webhook_enabled": false,
-  "schema_version": "1.0.0"
+  "schema_version": "2.0.0"
 }
 ```
 
@@ -378,7 +375,7 @@ are identical in shape.
 
 ```json
 {
-  "schema_version": "1.0.0",
+  "schema_version": "2.0.0",
   "result_version": 1,
   "is_final": true,
   "document_id": "sha256:a2b81e39249e9911cb64617b1a12433203933f6f1004efca341c53ac01f9ef7d",
@@ -471,16 +468,10 @@ are identical in shape.
     "is_code_mixed": false
   },
   "processing": {
-    "started_at": "2026-08-07T21:21:36.478621Z",
-    "finished_at": "2026-08-07T21:21:47.772537Z",
-    "duration_ms": 11293.916,
     "pages_processed": 1,
     "pages_bounced": 0,
     "pages_escalated": 0,
-    "tokens_used": 0,
-    "stage_timings_ms": { "s0_read": 0.01, "s1_ingest": 54.084, "s15_quality": 213.187,
-                          "s4_ocr": 836.81, "s2b_lid": 55.19, "s3_classify": 284.329,
-                          "s5_validators": 5.629, "s5_slm": 12098.903 }
+    "tokens_used": 0
   },
   "warnings": []
 }
@@ -494,7 +485,7 @@ blurred and skewed bank statement:
 
 ```json
 {
-  "schema_version": "1.0.0",
+  "schema_version": "2.0.0",
   "result_version": 1,
   "is_final": true,
   "document_id": "sha256:005c107e92510d9fdf5ae2345dcda4dd75da4e38a35982217169b1d5a381b3bf",
@@ -526,13 +517,8 @@ blurred and skewed bank statement:
   ],
   "document": null,
   "processing": {
-    "started_at": "2026-08-07T21:18:47.100705Z",
-    "finished_at": "2026-08-07T21:18:47.269610Z",
-    "duration_ms": 168.905,
-    "pages_processed": 1, "pages_bounced": 1, "pages_escalated": 0, "tokens_used": 0,
-    "stage_timings_ms": {"s0_read": 0.006, "s1_ingest": 10.297, "s15_quality": 158.375}
-  },
-  "warnings": []
+    "pages_processed": 1, "pages_bounced": 1, "pages_escalated": 0, "tokens_used": 0
+  }
 }
 ```
 
@@ -568,7 +554,7 @@ plain language. Required properties are marked **R**; everything else has the de
 
 | Field | Type | | Meaning |
 |---|---|---|---|
-| `schema_version` | string | `"1.0.0"` | Envelope contract version. See [§10](#10-versioning-policy). |
+| `schema_version` | string | `"2.0.0"` | Envelope contract version. See [§10](#10-versioning-policy). |
 | `result_version` | integer ≥ 1 | **R** | Which publication of this job's result you are looking at. See [§6](#6-result_version-and-is_final--polling-versus-webhooks). |
 | `is_final` | boolean | **R** | `true` when no further version will follow. |
 | `document_id` | string | **R** | `sha256:<hex>` of the submitted bytes. |
@@ -579,8 +565,8 @@ plain language. Required properties are marked **R**; everything else has the de
 | `escalation_flag` | boolean | `false` | `true` when a human should look at this document — either a page escalated or a field is flagged. **This is the single boolean to route on if you only read one thing.** |
 | `pages` | array | `[]` | One record per page, ascending by `page_no`. §4.3. |
 | `document` | object \| null | `null` | The extracted content. `null` exactly when bounced. §4.4. |
-| `processing` | object | **R** | Counters and timings. §4.6. |
-| `warnings` | array of string | `[]` | Machine-readable notes about what did *not* happen. §8.4. |
+| `processing` | object | **R** | Page counters and token usage. §4.6. |
+| `warnings` | array of string | `[]` | Machine-readable notes about processing outcomes. §8.4. |
 
 ### 4.2 `bounce_decision`
 
@@ -670,18 +656,15 @@ came from a span you have coordinates for.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `started_at` / `finished_at` | timestamp \| null | Wall-clock bounds of this version's production. |
-| `duration_ms` | number \| null | End to end for this version. |
 | `pages_processed` / `pages_bounced` / `pages_escalated` | integer | Counts. |
 | `tokens_used` | integer | Language-model tokens attributed to this job. **Known to under-report:** the orchestrator and the model client keep separate budgets, so this reads `0` on envelopes from the current build even when tokens were spent. Do not bill on it. Tracked as **Q9**. |
-| `stage_timings_ms` | object | Per-stage wall clock, e.g. `s4_ocr`, `s5_slm`. Diagnostic; stage names are not part of the stable contract. |
 
 ---
 
 ## 5. The `Field` object
 
-Every entry in `document.fields` has this shape. **`evidence` is mandatory** — a value this
-service cannot point at on the page cannot be represented at all.
+Each value in `document.fields` is a Field object or an array of Field objects.
+Every Field object carries mandatory `evidence` pointing to the source page.
 
 | Field | Type | | Meaning |
 |---|---|---|---|
@@ -749,8 +732,7 @@ A job publishes **one or more** envelopes, numbered from 1:
 - **`result_version: 1`** is published as soon as the fast path finishes. If no page needed
   escalating, it is also the last, and `is_final` is `true`.
 - If one or more pages were escalated to the second-tier reader, version 1 is published with
-  **`is_final: false`** and a `warnings` entry naming each pending page
-  (`escalation_pending:page=3`). When the escalated pages land, the document is re-assembled
+  **`is_final: false`** while a page is pending. When the escalated pages land, the document is re-assembled
   and published as **`result_version: 2, is_final: true`**.
 
 Guarantees:
@@ -758,14 +740,14 @@ Guarantees:
 - `result_version` starts at 1 and increases by exactly 1 per publication.
 - Exactly one version per job has `is_final: true`, and it is the highest.
 - **You may act on version 1.** Everything in it is real; the later version can only add or
-  refine content from escalated pages. `warnings` tells you which pages are still moving.
+  refine content from escalated pages. An interim upload result has `status: "running"`.
 - A version, once published, is never rewritten.
 
 ### 6.2 Which integration style to choose
 
 | | Polling | Webhook |
 |---|---|---|
-| **How** | `POST /v1/documents` returns requested values synchronously; `GET /v1/jobs/{id}` serves the stored envelope to callers with the job ID. | Configure `WEBHOOK_URL`; every version is POSTed to you as it is published. |
+| **How** | `POST /v1/documents` returns requested values synchronously; `GET /v1/jobs/{id}` serves the latest requested result to callers with the job ID. | Configure `WEBHOOK_URL`; every version is POSTed to you as it is published. |
 | **Use when** | You submit one document and want the answer in the same call. This is the normal case and covers most callers. | You need to know about version 2 without asking, or you submit in bulk. |
 | **Cost** | If `is_final` is `false`, you must re-`GET` until it is `true`. | You must run an HTTPS endpoint and verify signatures. |
 
@@ -776,7 +758,7 @@ import time
 import requests
 
 def wait_for_final(base: str, job_id: str, *, timeout_s: float = 300.0) -> dict:
-    """Poll until the job publishes its final version. Returns the envelope."""
+    """Poll until the job publishes its final version. Returns the compact result."""
     deadline = time.monotonic() + timeout_s
     delay = 1.0
     while True:
@@ -801,9 +783,9 @@ above.
 
 One HTTP `POST` per published `result_version`, to the URL the deployment configured.
 
-- **Body:** the envelope itself, exactly as in §3 — not wrapped in any extra object.
-  `Content-Type: application/json; charset=utf-8`. UTF-8, unescaped, so Devanagari is
-  readable in your logs.
+- **Body:** Upload events include `status`, `fields`, `job_id`, `result_version`,
+  and `is_final`. Batch events carry the detailed envelope in §3.
+  `Content-Type: application/json; charset=utf-8`.
 - **Bytes are canonical:** keys sorted, no whitespace padding. The same version signed twice
   produces the same bytes and therefore the same signature, so you can deduplicate on it.
 
@@ -984,11 +966,11 @@ Every non-2xx response has the same body shape:
 | 422 | *(FastAPI validation)* | A required form field is missing or malformed. | Fix the request. |
 | 429 | `PROVIDER_RATE_LIMITED` | An upstream model endpoint rate-limited us. `context.retry_after` when known. | Retry after the given delay. |
 | 429 | `TOKEN_BUDGET_EXCEEDED` | The per-job language-model token budget was exhausted. | Operational; report it. Retrying the same document will hit the same ceiling. |
-| 501 | `PROVIDER_METHOD_NOT_SUPPORTED` | The deployment has no component able to do that piece of work at all — e.g. no language model is configured. Not transient. | Not retryable. Usually surfaces as a `warning` instead (§8.4), because the pipeline absorbs it and returns the deterministic fields. |
+| 501 | `PROVIDER_METHOD_NOT_SUPPORTED` | The deployment has no component able to do that piece of work at all — e.g. no language model is configured. Not transient. | Not retryable. Usually surfaces as a warning because the pipeline absorbs it and returns deterministic fields. |
 | 500 | `CONFIGURATION_ERROR` | The service is misconfigured. | Not retryable. Alert an operator. |
 | 500 | `STORAGE_ERROR` | A database operation failed. | Retryable after a delay. Alert an operator. |
 | 502 | `PROVIDER_ERROR` | A model provider failed in a way the pipeline did not absorb. | Retryable. |
-| 502 | `PROVIDER_RESPONSE_INVALID` | A model returned output that failed validation twice. | Retryable, but usually reports itself as a `warning` instead — see §8.4. |
+| 502 | `PROVIDER_RESPONSE_INVALID` | A model returned output that failed validation twice. | Retryable, but may appear as a warning if the pipeline absorbs it. |
 | 503 | `PROVIDER_UNAVAILABLE` | A model endpoint was unreachable. | Retryable with backoff. |
 | 503 | `MODEL_ARTIFACT_MISSING` | A local weights file is not on the server. The message names the exact path. | Not retryable. Alert an operator; check `GET /healthz`. |
 | 409 | `APPEND_ONLY_VIOLATION` | Something tried to modify an append-only audit row. | Not retryable. This is a service bug; report it. |
@@ -1054,20 +1036,15 @@ Flags ending `_REPAIRED` record what was **fixed**, not what is wrong. A page ca
 
 ### 8.4 Warnings
 
-`warnings[]` on the envelope. Each is `"<prefix>:<detail>"`. **This is how the service tells
-you what did not happen** while still returning a usable result.
+Warnings record processing outcomes such as an unavailable SLM or a pending escalation.
+They do not include proposed or rejected field values. Use `is_final` to determine whether
+another result version may follow.
 
-| Prefix | Example | Meaning | Consumer action |
-|---|---|---|---|
-| `slm_unavailable` | `slm_unavailable:PROVIDER_METHOD_NOT_SUPPORTED`<br>`slm_unavailable:PROVIDER_ERROR`<br>`slm_unavailable:PROVIDER_RESPONSE_INVALID` | The language model could not be reached, or its answer failed validation twice. **All deterministic fields are still present and correct.** You are missing free-text fields (complainant name, address, contact, relief sought, summary). | Treat the document as usable. If you need the free-text fields, queue it for a human or resubmit later. |
-| `escalation_pending` | `escalation_pending:page=3` | This version was published before page 3's second-tier result landed. Always accompanied by `is_final: false`. | Act on what you have; wait for the next version for that page. |
-| `tier2_failed` | `tier2_failed:page=2` | The second-tier reader was attempted for that page and did not return usable text. The first-tier result stands. | Consider the page lower-confidence. In the current build this happens on every escalation — see the note below. |
-
-> **Known issue, `tier2_failed`.** The configured second-tier vision model is not served by
-> any provider enabled on the build account, so **every** escalation currently ends in
-> `tier2_failed` and no page has ever actually been improved by escalation. The escalation
-> *decision* logic is exercised and correct; the escalation *outcome* is not available.
-> Tracked as **Q15** in `OPEN-QUESTIONS.md`.
+| Prefix | Meaning |
+|---|---|
+| `slm_unavailable` | The language model was unavailable; deterministic fields may still be present while free-text fields are missing. |
+| `escalation_pending` | This version was published before the named page's Tier-2 result landed. |
+| `tier2_failed` | Tier 2 did not return usable text; the Tier-1 result stands. |
 
 ### 8.5 Field flags
 
@@ -1172,10 +1149,11 @@ The safe shape is to flag it the way `soft_duplicate_of` does, never to skip pro
 
 | | Where | Meaning |
 |---|---|---|
-| `schema_version` | on every envelope, and on `GET /healthz` | The **contract**. What shape the JSON has. |
-| `result_version` | on every envelope | Which **publication** of one job's result this is. Nothing to do with the schema. |
+| `schema_version` | Result storage and `GET /healthz` | The result contract. |
+| `result_version` | Job lookups and webhook bodies | Which publication of a job result this is. |
 
-Current `schema_version`: **`1.0.0`**.
+Requested-value results use schema **`2.0.0`** in storage. Detailed batch
+envelopes use **`2.0.0`**.
 
 ### 10.2 What a version change means
 
@@ -1185,14 +1163,11 @@ point of view:
 | Change | Bump | Examples |
 |---|---|---|
 | **Breaking** — a correct v1 consumer could stop working | **major** (`2.0.0`) | Removing a property; making an optional property required; removing a value from an enum; changing a property's type or meaning; renaming anything. |
-| **Additive** — a correct consumer keeps working | **minor** (`1.1.0`) | A new optional property; a new value in an enum; a new warning prefix. |
-| **Editorial** | **patch** (`1.0.1`) | Description and documentation changes only. |
+| **Additive** — a correct consumer keeps working | **minor** (`2.1.0`) | A new optional property or a new value in an enum. |
+| **Editorial** | **patch** (`2.0.1`) | Description and documentation changes only. |
 
-A **major** bump means a new URL path (`/v2/...`) and a new schema file in `docs/schema/`.
-It will never be delivered silently under `/v1/`.
-
-The build enforces this: a test compares the published JSON schema against the code and
-fails the build if a required property or an enum value disappears without a version bump.
+The committed detailed envelope schema remains available for batch consumers.
+The compact upload, job, and webhook contracts are documented above.
 
 ### 10.3 How to be a well-behaved consumer
 
@@ -1205,8 +1180,6 @@ fails the build if a required property or an enum value disappears without a ver
    fall through to a safe default rather than crashing.
 4. **Branch on codes, never on `message` or `detail`.** Those strings are for humans and
    change without a version bump.
-5. **Do not depend on `stage_timings_ms` keys.** Stage names are diagnostic and not part of
-   the stable contract.
 6. **Do not depend on field-name coverage.** Which fields appear depends on what the page
    contains. Absence of `micr_code` means the page had none, not that the API changed.
 

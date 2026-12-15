@@ -543,7 +543,11 @@ def prediction_from_result(doc_id: str, result: Any) -> dict[str, Any]:
 
     fields: dict[str, Any] = {}
     if envelope.document is not None:
-        fields = {name: _field_payload(f) for name, f in envelope.document.fields.items()}
+        fields = {
+            name: [_field_payload(field) for field in entry]
+            if isinstance(entry, list) else _field_payload(entry)
+            for name, entry in envelope.document.fields.items()
+        }
 
     # The harness's ``escalated`` means "stage s4_router fired Tier 2".  The
     # envelope's ``escalation_flag`` means something broader — assemble.py ORs
@@ -562,13 +566,6 @@ def prediction_from_result(doc_id: str, result: Any) -> dict[str, Any]:
     reasons = [outcome.escalation.detail for outcome in routed]
     escalated = bool(routed) if outcomes else bool(envelope.escalation_flag)
 
-    timings = {
-        str(key): float(value)
-        for key, value in envelope.processing.stage_timings_ms.items()
-    }
-    if envelope.processing.duration_ms is not None:
-        timings["e2e_total"] = float(envelope.processing.duration_ms)
-
     payload: dict[str, Any] = {
         "doc_id": doc_id,
         "result_version": int(envelope.result_version),
@@ -580,8 +577,7 @@ def prediction_from_result(doc_id: str, result: Any) -> dict[str, Any]:
         "shadow_sampled": any(outcome.shadow_sampled for outcome in outcomes),
         "pages": pages,
         "fields": fields,
-        "timings_ms": timings,
-        # Beyond the harness contract; ignored by the scorer, read by the report.
+        # Preserve warnings for outage fallback and report diagnostics.
         "warnings": list(envelope.warnings),
         #: The envelope's broader "a human should look at this" flag.
         "needs_review": bool(envelope.escalation_flag),
@@ -778,7 +774,7 @@ def run_sweep(
                 payload = prediction_from_result(doc.doc_id, result)
                 envelope = result.final
                 record.status = "ok"
-                record.pipeline_ms = envelope.processing.duration_ms
+                record.pipeline_ms = record.wall_ms
                 record.line_count = sum(len(page["lines"]) for page in payload["pages"])
                 record.field_count = len(payload["fields"])
                 record.result_versions = len(result.envelopes)

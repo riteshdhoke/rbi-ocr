@@ -18,7 +18,7 @@ concatenation and rejects a mismatch.
 **Invariant 8 — the gate is inside the assembler.**  There is no route from a
 provider's answer into a published :class:`~app.contracts.envelope.Field` that
 skips :func:`~app.stages.s5_slm.apply_grounding_gate`, so a fabricated value
-becomes a machine-readable warning rather than content.
+is rejected and never published as content.
 
 The schema check validates a *really assembled* envelope against the committed
 ``docs/schema/result_envelope.schema.json``.  It uses the small validator in
@@ -62,14 +62,12 @@ from app.contracts.ocr import (
 )
 from app.settings import Settings
 from app.stages.assemble import (
-    GROUNDING_WARNING_PREFIX,
     PageAssembly,
     assemble_envelope,
     build_complaint_summary,
     build_page_result,
     derive_language_summary,
     merge_field_candidates,
-    utc_now,
 )
 from app.stages.s5_validators import run_validators
 
@@ -483,7 +481,7 @@ class TestComplaintSummary:
 
 
 class TestGroundingInsideTheAssembler:
-    def test_a_fabricated_value_becomes_a_warning_not_a_field(
+    def test_a_fabricated_value_is_rejected_from_the_fields(
         self, latin_page: OCRPage, settings: Settings
     ) -> None:
         envelope = assemble_envelope(
@@ -505,37 +503,7 @@ class TestGroundingInsideTheAssembler:
         )
         assert envelope.document is not None
         assert "complainant_address" not in envelope.document.fields
-        assert envelope.warnings == (
-            (
-                f"{GROUNDING_WARNING_PREFIX}:page=1"
-                ":field=complainant_address:reason=ungrounded"
-            ),
-        )
         assert envelope.escalation_flag is True
-
-    def test_the_warning_never_repeats_the_unverified_string(
-        self, latin_page: OCRPage, settings: Settings
-    ) -> None:
-        """The warning list is the part of the envelope a log aggregator prints."""
-        fabricated = "Plot 17, Shanti Nagar, Pune 411001"
-        envelope = assemble_envelope(
-            document_id="doc-1",
-            provider_profile="laptop",
-            pages=[
-                PageAssembly(
-                    page=latin_page,
-                    raw_fields={
-                        "complainant_address": RawField(
-                            name="complainant_address",
-                            value=fabricated,
-                            confidence=0.95,
-                        )
-                    },
-                )
-            ],
-            settings=settings,
-        )
-        assert all(fabricated not in warning for warning in envelope.warnings)
 
     def test_a_grounded_value_is_published_with_slm_provenance(
         self, latin_page: OCRPage, settings: Settings
@@ -563,7 +531,6 @@ class TestGroundingInsideTheAssembler:
         assert field.value == NAME_LINE
         assert field.source == "slm"
         assert field.evidence.span.line_index == 1
-        assert envelope.warnings == ()
 
     def test_the_assembly_input_cannot_carry_pre_gated_fields(self) -> None:
         """Structural: there is no ``fields`` on :class:`PageAssembly`, so the
@@ -740,7 +707,6 @@ class TestEnvelope:
                 ),
             ],
             validator_report=report,
-            processing=ProcessingStats(started_at=utc_now(), finished_at=utc_now()),
             settings=settings,
         )
         payload = json.loads(envelope.model_dump_json())
@@ -922,20 +888,7 @@ class TestEnvelope:
         )
         assert envelope.result_version == 2
         assert envelope.is_final is False
-        assert envelope.schema_version == "1.0.0"
-
-    def test_duration_is_derived_when_only_timestamps_are_given(
-        self, latin_page: OCRPage, settings: Settings
-    ) -> None:
-        started = utc_now()
-        envelope = assemble_envelope(
-            document_id="doc-1",
-            provider_profile="laptop",
-            pages=[PageAssembly(page=latin_page)],
-            processing=ProcessingStats(started_at=started, finished_at=started),
-            settings=settings,
-        )
-        assert envelope.processing.duration_ms == 0.0
+        assert envelope.schema_version == "2.0.0"
 
     def test_code_mix_threshold_comes_from_settings(
         self, bilingual_page: OCRPage, make_settings: Callable[..., Settings]

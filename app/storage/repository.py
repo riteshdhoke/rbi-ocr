@@ -45,8 +45,13 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.contracts.envelope import QualityVerdict, ResultEnvelope
+from app.contracts.envelope import SCHEMA_VERSION, QualityVerdict, ResultEnvelope
 from app.contracts.errors import JobNotFound, StorageError
+from app.contracts.requested import (
+    REQUESTED_SCHEMA_VERSION,
+    PublishedResult,
+    RequestedResult,
+)
 from app.settings import Settings, get_settings
 from app.stages.s1_ingest import normalise_subject, soft_duplicate_key
 from app.storage.database import (
@@ -235,15 +240,12 @@ class JobStore:
                 raise JobNotFound(
                     f"no job with id {job_id!r}", context={"job_id": job_id}
                 )
-            _ = job.results  # materialise before the session closes
             return job
 
     def find_by_document_id(self, document_id: str) -> Job | None:
         """The job for an attachment's sha256, or ``None``."""
         with session_scope(self.sessions) as session:
             job = session.scalar(select(Job).where(Job.document_id == document_id))
-            if job is not None:
-                _ = job.results
             return job
 
     def set_status(
@@ -286,7 +288,7 @@ class JobStore:
     def record_result(
         self,
         job_id: str,
-        envelope: ResultEnvelope,
+        envelope: PublishedResult,
         *,
         actor: str = SYSTEM_ACTOR,
         update_status: bool = True,
@@ -331,27 +333,32 @@ class JobStore:
             session.add(row)
             job.latest_result_version = envelope.result_version
             job.is_final = envelope.is_final
-            if update_status and envelope.is_final:
-                bounced = (
-                    envelope.bounce_decision.decision is QualityVerdict.BOUNCE
-                )
-                job.status = (
+            audit_details = {
+                "result_version": envelope.result_version,
+                "is_final": envelope.is_final,
+            }
+            if isinstance(envelope, RequestedResult):
+                status = envelope.status
+                audit_details["status"] = status
+            else:
+                bounced = envelope.bounce_decision.decision is QualityVerdict.BOUNCE
+                status = (
+                    JobStatus.RUNNING.value if not envelope.is_final else
                     JobStatus.BOUNCED.value if bounced else JobStatus.COMPLETED.value
                 )
-            elif update_status:
-                job.status = JobStatus.RUNNING.value
+                audit_details.update(
+                    escalation_flag=envelope.escalation_flag,
+                    bounce=envelope.bounce_decision.decision.value,
+                )
+            if update_status:
+                job.status = status
             session.add(
                 AuditEvent(
                     job_id=job.id,
                     actor=actor,
                     action=AuditAction.RESULT_PUBLISHED.value,
                     entity=f"result:v{envelope.result_version}",
-                    after={
-                        "result_version": envelope.result_version,
-                        "is_final": envelope.is_final,
-                        "escalation_flag": envelope.escalation_flag,
-                        "bounce": envelope.bounce_decision.decision.value,
-                    },
+                    after=audit_details,
                 )
             )
             try:
@@ -375,23 +382,40 @@ class JobStore:
                 )
             )
 
-    def latest_envelope(self, job_id: str) -> ResultEnvelope | None:
-        """The highest stored version, revalidated through the contract.
+    def latest_envelope(
+        self, job_id: str, *, at_version: int | None = None,
+    ) -> PublishedResult | None:
+        """Read the latest stored result or the version observed with a job snapshot.
 
         Revalidated rather than returned as raw JSON so a schema drift between
         what was written and what the models now accept surfaces here, at the
         read, instead of in a consumer's parser.
         """
         with session_scope(self.sessions) as session:
+            query = select(Result).where(Result.job_id == job_id)
+            if at_version is not None:
+                query = query.where(Result.result_version == at_version)
             row = session.scalar(
-                select(Result)
-                .where(Result.job_id == job_id)
-                .order_by(Result.result_version.desc())
-                .limit(1)
+                query.order_by(Result.result_version.desc()).limit(1)
             )
             if row is None:
                 return None
-            return ResultEnvelope.model_validate(row.envelope)
+            if row.schema_version == REQUESTED_SCHEMA_VERSION:
+                return RequestedResult.model_validate(row.envelope)
+            if row.schema_version == SCHEMA_VERSION:
+                return ResultEnvelope.model_validate(row.envelope)
+            # A deployment may start before its data migration has run, or
+            # encounter a result written by a newer app version. Never feed an
+            # unsupported envelope to Pydantic: treating it as absent lets an
+            # identical document be re-extracted in the active schema.
+            _LOG.warning(
+                "ignoring unsupported stored result schema | "
+                "job=%s version=%d schema=%s",
+                job_id,
+                row.result_version,
+                row.schema_version,
+            )
+            return None
 
     # ----------------------------------------------------------------- audit
     def record_audit(

@@ -63,7 +63,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date
@@ -95,6 +95,7 @@ __all__ = [
     "BANK_NAME_MARGIN",
     "BANK_NAME_SCORE_FLOOR",
     "CARD_PAN_LENGTHS",
+    "DATE_PATTERNS",
     "IFSC_STRUCTURE",
     "INDIC_DIGIT_TRANSLATION",
     "MICR_STRUCTURE",
@@ -112,6 +113,7 @@ __all__ = [
     "ValidatorHit",
     "ValidatorReport",
     "account_length_class",
+    "amount_value_match",
     "classify_reference",
     "default_bank_records",
     "default_bank_table",
@@ -824,17 +826,30 @@ _GROUPING_INDIAN: Final[re.Pattern[str]] = re.compile(r"^\d{1,2}(?:,\d{2})*,\d{3
 #: Beyond this many integer digits a "number" is an identifier, not an amount.
 _AMOUNT_MAX_INTEGER_DIGITS: Final[int] = 15
 
+_AMOUNT_LABEL_RE: Final[re.Pattern[str]] = re.compile(
+    r"\bamount(?:\s+(?:in dispute|debited|credited|paid|transferred|due))?"
+    r"(?:\s*\([^)]*\))?\s*(?:[:：=]\s*|\s+)$",
+    re.IGNORECASE,
+)
+_DATE_ISO_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?<![\w/.-])(\d{4})-(\d{2})-(\d{2})(?!\d|[/.-]\d)"
+)
 _DATE_NUMERIC_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?<![\d])(\d{1,2})([/\-.])(\d{1,2})\2(\d{2,4})(?![\d])"
+    r"(?<![\w/.-])(\d{1,2})([/\-.])(\d{1,2})\2(\d{4}|\d{2})(?![\d]|[/.-]\d)"
 )
 _DATE_DMY_TEXT_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?<![\w])(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9})\.?,?\s+(\d{4})(?![\d])",
+    r"(?<![\w])(\d{1,2})(?:st|nd|rd|th)?(?:\s+|[-/])([A-Za-z]{3,9})"
+    r"\.?,?(?:\s+|[-/])(\d{4})(?![\d])",
     re.IGNORECASE,
 )
 _DATE_MDY_TEXT_RE: Final[re.Pattern[str]] = re.compile(
     r"(?<![\w])([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})(?![\d])",
     re.IGNORECASE,
 )
+
+_NUMERIC_DATE_PATTERNS = (_DATE_ISO_RE, _DATE_NUMERIC_RE)
+DATE_PATTERNS = (*_NUMERIC_DATE_PATTERNS, _DATE_DMY_TEXT_RE, _DATE_MDY_TEXT_RE)
+
 
 _MONTH_NAMES: Final[Mapping[str, int]] = {
     "jan": 1,
@@ -869,13 +884,13 @@ _MONTH_NAMES: Final[Mapping[str, int]] = {
 _YEAR_PIVOT: Final[int] = 70
 
 _IFSC_TOKEN_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?<![A-Za-z0-9])[A-Za-z]{4}[0-9][A-Za-z0-9]{6}(?![A-Za-z0-9])"
+    r"(?<!\w)[A-Za-z]{4}0[A-Za-z0-9]{6}(?!\w)"
 )
 _ALNUM_11_TOKEN_RE: Final[re.Pattern[str]] = re.compile(
     r"(?<![A-Za-z0-9])[A-Za-z0-9]{11}(?![A-Za-z0-9])"
 )
 _DIGIT_RUN_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?<![\d])\d[\d \-]{7,24}\d(?![\d])"
+    r"[0-9](?:[ \t-]*[0-9]){8,}(?![\w/-]|\.\d)"
 )
 _MICR_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"(?<![\d])\d{9}(?![\d])")
 _REFERENCE_TOKEN_RE: Final[re.Pattern[str]] = re.compile(
@@ -899,21 +914,16 @@ _LAST4_RE: Final[re.Pattern[str]] = re.compile(r"(?<![\d])\d{4}(?![\d])")
 #: reading-order sort in ``app.providers.local`` therefore emits label then
 #: value in the same row, which is exactly what makes the previous line the
 #: right amount of context.
-ACCOUNT_CUES: Final[tuple[str, ...]] = (
-    "account number",
-    "account no",
-    "account #",
-    "a/c no",
-    "a/c number",
-    "a/c",
-    "acct",
-    "account",
-    "खाता संख्या",
-    "खाता क्रमांक",
-    "खाते क्रमांक",
-    "खाता",
-    "खाते",
+_ACCOUNT_LABEL = re.compile(
+    r"(?<!\w)(?:(?:bank\s+)?(?:account|acct|a\s*/\s*c)"
+    r"(?:\s*(?:number|no\.?|#))?(?!\w)"
+    r"|खाता संख्या|खाता क्रमांक|खाते क्रमांक|खाता|खाते)"
+    r"(?:[ \t]+is\b)?",
+    re.IGNORECASE,
 )
+_IFSC_LABEL = re.compile(r"(?<!\w)ifsc(?:\s+code)?\b", re.IGNORECASE)
+_IDENTIFIER_SEPARATOR = re.compile(r"[ \t:：#–—-]*")
+_ACCOUNT_LIST_SEPARATOR = re.compile(r"\s*(?:,|;|and\b|or\b)\s*", re.IGNORECASE)
 CARD_CUES: Final[tuple[str, ...]] = (
     "card",
     "debit card",
@@ -1185,6 +1195,10 @@ def parse_indian_date(text: str) -> DateParse:
     check against the crop in two seconds (invariant 9).
     """
     candidate = normalise_digits(text).strip()
+    iso = _DATE_ISO_RE.fullmatch(candidate)
+    if iso is not None:
+        year, month, day = map(int, iso.groups())
+        return _iso_or_failure(day, month, year, "ymd")
     numeric = _DATE_NUMERIC_RE.fullmatch(candidate)
     if numeric is not None:
         return _iso_or_failure(
@@ -1232,6 +1246,56 @@ def classify_reference(token: str) -> str | None:
     return None
 
 
+def ifsc_token_matches(text: str) -> Iterator[re.Match[str]]:
+    """Find complete IFSC-shaped tokens using offset-preserving digit normalization."""
+    yield from _IFSC_TOKEN_RE.finditer(normalise_digits(text))
+
+
+def _value_start_after_label(
+    label: re.Pattern[str], text: str, previous: str,
+) -> Iterator[int]:
+    for match in label.finditer(text):
+        yield _IDENTIFIER_SEPARATOR.match(text, match.end()).end()
+    if any(
+        _IDENTIFIER_SEPARATOR.fullmatch(previous[match.end():])
+        for match in label.finditer(previous)
+    ):
+        yield _IDENTIFIER_SEPARATOR.match(text).end()
+
+
+def account_value_matches(text: str) -> Iterator[re.Match[str]]:
+    """Read account-number candidates starting at an already identified value cell."""
+    ascii_text = normalise_digits(text)
+    date_ranges = [
+        match.span()
+        for pattern in _NUMERIC_DATE_PATTERNS
+        for match in pattern.finditer(ascii_text)
+    ]
+    start = _IDENTIFIER_SEPARATOR.match(ascii_text).end()
+    while start < len(ascii_text):
+        if any(left <= start < right for left, right in date_ranges):
+            return
+        stop = min((left for left, _ in date_ranges if left > start), default=len(ascii_text))
+        match = _DIGIT_RUN_RE.match(ascii_text, start, stop)
+        if not match:
+            return
+        yield match
+        separator = _ACCOUNT_LIST_SEPARATOR.match(ascii_text, match.end())
+        if not separator:
+            return
+        start = separator.end()
+
+
+def labeled_account_spans(text: str, previous: str = "") -> Iterator[tuple[int, int]]:
+    for offset in _value_start_after_label(_ACCOUNT_LABEL, text, previous):
+        for match in account_value_matches(text[offset:]):
+            yield offset + match.start(), offset + match.end()
+
+
+def account_digits(value: str) -> str:
+    return re.sub(r"[ \t-]", "", normalise_digits(value))
+
+
 # --------------------------------------------------------------------------- #
 # The validators
 # --------------------------------------------------------------------------- #
@@ -1260,21 +1324,18 @@ def validate_ifsc(scan: PageScan) -> list[ValidatorHit]:
     for position, text in enumerate(scan.ascii_texts):
         line = scan.lines[position]
         seen: set[tuple[int, int]] = set()
-        for match in _IFSC_TOKEN_RE.finditer(text):
-            token = match.group(0).upper()
-            if not IFSC_STRUCTURE.match(token):
-                continue
+        for match in ifsc_token_matches(text):
             seen.add(match.span())
             hits.append(
-                _ifsc_hit(scan, position, line, match.start(), match.end(), token)
+                _ifsc_hit(scan, position, line, match.start(), match.end(), match[0].upper())
             )
-        if not _has_cue(scan.contexts[position], ("ifsc",)):
-            continue
-        for match in _ALNUM_11_TOKEN_RE.finditer(text):
-            if match.span() in seen:
+        previous = scan.ascii_texts[position - 1] if position else ""
+        for start in sorted(set(_value_start_after_label(_IFSC_LABEL, text, previous))):
+            match = _ALNUM_11_TOKEN_RE.match(text, start)
+            if match is None or match.span() in seen:
                 continue
-            token = match.group(0).upper()
-            if IFSC_STRUCTURE.match(token) or not any(c.isalpha() for c in token):
+            token = match[0]
+            if not any(c.isalpha() for c in token) or not any(c.isdecimal() for c in token):
                 continue
             checks = (
                 CheckOutcome(
@@ -1362,14 +1423,10 @@ def validate_account_number(scan: PageScan) -> list[ValidatorHit]:
     """
     hits: list[ValidatorHit] = []
     for position, text in enumerate(scan.ascii_texts):
-        if not _has_cue(scan.contexts[position], ACCOUNT_CUES):
-            continue
+        previous = scan.ascii_texts[position - 1] if position else ""
         line = scan.lines[position]
-        for match in _DIGIT_RUN_RE.finditer(text):
-            raw = match.group(0)
-            digits = re.sub(r"[ \-]", "", raw)
-            if not digits.isdigit():  # pragma: no cover - regex guarantees it
-                continue
+        for start, end in sorted(set(labeled_account_spans(text, previous))):
+            digits = account_digits(text[start:end])
             length_class = account_length_class(digits)
             checks = (
                 CheckOutcome(
@@ -1387,10 +1444,10 @@ def validate_account_number(scan: PageScan) -> list[ValidatorHit]:
             hits.append(
                 ValidatorHit(
                     field_name="account_number",
-                    value=line.text[match.start() : match.end()],
+                    value=line.text[start:end],
                     normalized=digits if passed else None,
                     confidence=_confidence(line, _weight_for(checks, unverified=True)),
-                    evidence=scan.evidence(position, match.start(), match.end()),
+                    evidence=scan.evidence(position, start, end),
                     checks=checks,
                     detail=ACCOUNT_CHECKSUM_POLICY,
                 )
@@ -1513,7 +1570,12 @@ def validate_utr_rrn(scan: PageScan) -> list[ValidatorHit]:
         has_cue = _has_cue(scan.contexts[position], REFERENCE_CUES)
         for match in _REFERENCE_TOKEN_RE.finditer(text):
             token = match.group(0).upper()
-            format_class = classify_reference(token)
+            has_digits = any(char.isdecimal() for char in token)
+            # Preserve an unreadable token in its own UTR cell for review.
+            # A word elsewhere in the line is not a plausible reference.
+            if not has_digits and match[0] != text.strip():
+                continue
+            format_class = classify_reference(token) if has_digits else None
             if format_class is not None:
                 needs_cue = next(
                     needs
@@ -1595,6 +1657,22 @@ def validate_micr(scan: PageScan) -> list[ValidatorHit]:
     return hits
 
 
+def amount_value_match(text: str) -> re.Match[str] | None:
+    """Locate an amount at the start of a cell whose label already identifies it."""
+    match = _AMOUNT_RE.match(text)
+    if match is None:
+        return None
+    end = match.end("mult") if match.group("mult") else match.end("num")
+    remainder = text[end:]
+    if (
+        re.match(r"[\w/:.-]", remainder)
+        and not remainder.startswith("/-")
+        and not re.match(r"\.(?:\s|$)", remainder)
+    ):
+        return None
+    return match
+
+
 def validate_amount(scan: PageScan) -> list[ValidatorHit]:
     """Monetary amounts: currency marks, lakh/crore words, Indian grouping.
 
@@ -1604,6 +1682,7 @@ def validate_amount(scan: PageScan) -> list[ValidatorHit]:
     * it carries a lakh/crore/thousand multiplier word;
     * it is grouped (``4,500``) or has a fraction, and the label context names
       money;
+    * it directly follows an amount label;
     * it is the entire line and the label context names money — the two-column
       form case, where ``₹`` sits on the label and the cell holds bare digits.
 
@@ -1614,6 +1693,9 @@ def validate_amount(scan: PageScan) -> list[ValidatorHit]:
     for position, text in enumerate(scan.ascii_texts):
         line = scan.lines[position]
         has_currency_cue = _has_cue(scan.contexts[position], CURRENCY_CUES)
+        numeric_dates = [
+            match.span() for pattern in _NUMERIC_DATE_PATTERNS for match in pattern.finditer(text)
+        ]
         stripped_line = text.strip()
         for match in _AMOUNT_RE.finditer(text):
             number = match.group("num")
@@ -1621,9 +1703,19 @@ def validate_amount(scan: PageScan) -> list[ValidatorHit]:
                 continue
             num_start = match.start("num")
             num_end = match.end("num")
+            if any(num_start < end and start < num_end for start, end in numeric_dates):
+                continue
             before = text[num_start - 1] if num_start else ""
             after = text[num_end] if num_end < len(text) else ""
-            if before in {"/", "-", ":"} or after in {"/", "-", ":"}:
+            labeled = _AMOUNT_LABEL_RE.search(text[:match.start("num")]) is not None
+            rupee_suffix = text.startswith("/-", num_end)
+            if (
+                before in {"/", "-"}
+                or (before == ":" and not labeled)
+                or (after in {"/", "-", ":"} and not rupee_suffix)
+                or (before.isalpha() and not match.group("cur"))
+                or (after.isalnum() and not match.group("mult"))
+            ):
                 continue  # a date or a time component, not an amount
             currency = match.group("cur")
             multiplier_word = match.group("mult")
@@ -1632,6 +1724,7 @@ def validate_amount(scan: PageScan) -> list[ValidatorHit]:
             if not (
                 currency
                 or multiplier_word
+                or labeled
                 or (grouped and has_currency_cue)
                 or (standalone and has_currency_cue)
             ):
@@ -1692,13 +1785,15 @@ def validate_date(scan: PageScan) -> list[ValidatorHit]:
     silent one, and a reviewer sees the note beside the crop.
     """
     hits: list[ValidatorHit] = []
-    patterns = (_DATE_NUMERIC_RE, _DATE_DMY_TEXT_RE, _DATE_MDY_TEXT_RE)
     for position, text in enumerate(scan.ascii_texts):
         line = scan.lines[position]
-        context = scan.contexts[position]
-        field_name, role_detail = _date_role(context)
+        field_name, role_detail = _date_role(text)
+        if role_detail.startswith("role inferred") and position:
+            previous = scan.ascii_texts[position - 1]
+            if not any(pattern.search(previous) for pattern in DATE_PATTERNS):
+                field_name, role_detail = _date_role(previous)
         claimed: list[tuple[int, int]] = []
-        for pattern in patterns:
+        for pattern in DATE_PATTERNS:
             for match in pattern.finditer(text):
                 if any(
                     start < match.end() and match.start() < end
@@ -1730,7 +1825,7 @@ def validate_date(scan: PageScan) -> list[ValidatorHit]:
     return hits
 
 
-def _date_role(context: str) -> tuple[str, str | None]:
+def _date_role(context: str) -> tuple[str, str]:
     if _has_cue(context, COMPLAINT_DATE_CUES):
         return "complaint_date", "role from label cue"
     if _has_cue(context, TRANSACTION_DATE_CUES):

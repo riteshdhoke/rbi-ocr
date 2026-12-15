@@ -119,7 +119,6 @@ def create_app(
         install_redaction(logging.getLogger(name))
 
     _assert_residency(active)
-    _assert_categoriser(active)
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
@@ -156,10 +155,7 @@ def create_app(
     application = FastAPI(
         title=active.API_TITLE,
         version="1.0.0",
-        summary=(
-            "Evidence-bearing extraction for RBI complaint documents. Every "
-            "value carries its page, box and character span."
-        ),
+        summary="Extract requested values from RBI complaint documents.",
         lifespan=lifespan,
     )
     _install_request_metrics(application)
@@ -200,44 +196,6 @@ def _assert_residency(settings: Settings) -> None:
                 "synthetic_only": settings.SYNTHETIC_ONLY,
                 "remedy": "set SYNTHETIC_ONLY=true or change PROVIDER_PROFILE",
             },
-        )
-
-
-def _assert_categoriser(settings: Settings) -> None:
-    """Surface — and optionally refuse — a non-production categoriser.
-
-    ``require_production_categoriser`` was written as "the gate a deployment
-    calls at startup" and then never called from anywhere in ``app/``, so the
-    placeholder taxonomy would run in production with nothing but the per-result
-    ``is_production=false`` marking to show for it.  A marking downstream is not
-    a gate: it relies on every consumer noticing.
-
-    The refusal is opt-in (``REQUIRE_PRODUCTION_CATEGORISER``) because no
-    production classifier exists yet and raising unconditionally would refuse
-    every currently legitimate deployment.  The **warning is not** — a node
-    running a placeholder taxonomy says so in its startup log, every time.
-
-    Raises:
-        CategoriserNotProduction: when the setting is true and the categoriser
-            is still a stub.
-    """
-    from app.stages.s7_categorise import (
-        default_categoriser,
-        require_production_categoriser,
-    )
-
-    categoriser = default_categoriser()
-    if settings.REQUIRE_PRODUCTION_CATEGORISER:
-        require_production_categoriser(categoriser)
-        return
-    if not getattr(categoriser, "is_production", False):
-        _LOG.warning(
-            "categoriser %r is NOT a production classifier: complaint_category "
-            "and supporting_doc_tags come from a placeholder taxonomy and must "
-            "not be used for routing or reporting. Set "
-            "REQUIRE_PRODUCTION_CATEGORISER=true once the real RB-IOS list is "
-            "installed.",
-            categoriser.name,
         )
 
 

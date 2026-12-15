@@ -83,7 +83,7 @@ __all__ = [
 
 #: Bumped only for a breaking change; ``tests/unit/test_contracts_schema.py``
 #: fails the build if a required property or enum value disappears without it.
-SCHEMA_VERSION: Literal["1.0.0"] = "1.0.0"
+SCHEMA_VERSION: Literal["2.0.0"] = "2.0.0"
 
 #: BUILD-BRIEF sec. 3.3, verbatim.  ``classifier`` covers the page/category
 #: models; ``human`` covers a review-UI correction (P1-1).
@@ -425,7 +425,7 @@ class DocumentResult(BaseModel):
     document_class: PageClassLabel
     document_class_confidence: Confidence
     #: Keyed by field name; every value carries its own provenance.
-    fields: dict[str, Field] = _Field(default_factory=dict)
+    fields: dict[str, Field | list[Field]] = _Field(default_factory=dict)
     #: Requested names map to zero or more distinct evidence-bearing values.
     extracted_fields: dict[str, list[Field]] = _Field(default_factory=dict)
     # Accept the old key when loading historical results, but omit it from output.
@@ -508,15 +508,10 @@ class ProcessingStats(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    started_at: datetime | None = None
-    finished_at: datetime | None = None
-    duration_ms: float | None = _Field(default=None, ge=0.0)
     pages_processed: int = _Field(default=0, ge=0)
     pages_bounced: int = _Field(default=0, ge=0)
     pages_escalated: int = _Field(default=0, ge=0)
     tokens_used: int = _Field(default=0, ge=0)
-    #: Wall-clock per stage, for the p50/p95 cut in TEST-DATA-SPEC sec. 7.
-    stage_timings_ms: dict[str, float] = _Field(default_factory=dict)
 
 
 class ResultEnvelope(BaseModel):
@@ -532,7 +527,7 @@ class ResultEnvelope(BaseModel):
 
     #: Frozen literal: a breaking change requires a new major and a new file in
     #: ``docs/schema/``.
-    schema_version: Literal["1.0.0"] = SCHEMA_VERSION
+    schema_version: Literal["2.0.0"] = SCHEMA_VERSION
     result_version: int = _Field(ge=1)
     is_final: bool
     document_id: str = _Field(min_length=1)
@@ -555,26 +550,23 @@ class ResultEnvelope(BaseModel):
     @model_validator(mode="after")
     def _envelope_consistency(self) -> Self:
         from app.field_selection import (
-            matches_field,
+            group_fields,
             parse_requested_fields,
             partition_fields,
         )
 
         self.requested_fields = parse_requested_fields(self.requested_fields)
         if self.document is not None:
-            extracted, other, missing = partition_fields(
-                self.document.fields, self.requested_fields
-            )
+            groups = group_fields(self.document.fields, self.requested_fields)
+            extracted, other, missing = partition_fields(groups, self.requested_fields)
             self.document.extracted_fields = extracted
-            if self.requested_fields:
-                self.document.fields = {
-                    name: field for name, field in self.document.fields.items()
-                    if any(matches_field(name, key) and field in values
-                           for key, values in extracted.items())
-                }
-                self.document.other_fields = {}
-            else:
-                self.document.other_fields = other
+            visible = extracted if self.requested_fields else groups
+            self.document.fields = {
+                name: values[0] if len(values) == 1 else values
+                for name, values in visible.items()
+                if values
+            }
+            self.document.other_fields = {} if self.requested_fields else other
             self.document.missing_fields = missing
         seen: set[int] = set()
         previous = 0

@@ -126,7 +126,17 @@
         },
         "fields": {
           "additionalProperties": {
-            "$ref": "#/$defs/Field"
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Field"
+              },
+              {
+                "items": {
+                  "$ref": "#/$defs/Field"
+                },
+                "type": "array"
+              }
+            ]
           },
           "title": "Fields",
           "type": "object"
@@ -492,32 +502,6 @@
       "additionalProperties": false,
       "description": "Counters the eval harness and Prometheus read; never business data.",
       "properties": {
-        "duration_ms": {
-          "anyOf": [
-            {
-              "minimum": 0.0,
-              "type": "number"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Duration Ms"
-        },
-        "finished_at": {
-          "anyOf": [
-            {
-              "format": "date-time",
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Finished At"
-        },
         "pages_bounced": {
           "default": 0,
           "minimum": 0,
@@ -535,26 +519,6 @@
           "minimum": 0,
           "title": "Pages Processed",
           "type": "integer"
-        },
-        "stage_timings_ms": {
-          "additionalProperties": {
-            "type": "number"
-          },
-          "title": "Stage Timings Ms",
-          "type": "object"
-        },
-        "started_at": {
-          "anyOf": [
-            {
-              "format": "date-time",
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Started At"
         },
         "tokens_used": {
           "default": 0,
@@ -648,7 +612,7 @@
       "type": "object"
     }
   },
-  "$id": "https://rbi-ocr-service.invalid/schema/result_envelope/1.0.0/result_envelope.schema.json",
+  "$id": "https://rbi-ocr-service.invalid/schema/result_envelope/2.0.0/result_envelope.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "description": "The versioned, evidence-bearing result — PRD P0-10.\n\n``result_version`` starts at 1 and increments as escalated pages land or\na changed requested-field list triggers another extraction;\n``is_final`` is true only on the last one.  A consumer may act on version 1\nand reconcile later.",
@@ -740,8 +704,8 @@
       "type": "integer"
     },
     "schema_version": {
-      "const": "1.0.0",
-      "default": "1.0.0",
+      "const": "2.0.0",
+      "default": "2.0.0",
       "title": "Schema Version",
       "type": "string"
     },
@@ -763,5 +727,5 @@
   ],
   "title": "ResultEnvelope",
   "type": "object",
-  "x-schema-version": "1.0.0"
+  "x-schema-version": "2.0.0"
 }

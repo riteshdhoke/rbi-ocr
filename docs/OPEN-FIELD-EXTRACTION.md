@@ -113,23 +113,19 @@ extraction or validation.
 
 ## Requested fields per upload
 
-The optional `requested_fields` multipart input accepts comma-separated names, for
+The required `requested_fields` multipart input accepts comma-separated names, for
 example `complainant name, mobile, account number`. Names are normalized to Unicode
 snake_case, deduplicated and sorted; empty CSV entries are ignored. The input has a
 4,096-character size limit, with no field-name allowlist.
 
-The list guides model extraction and can identify plain labels with a value on the
-next nearby OCR line in offline mode. Extraction still discovers additional fields.
-Requesting fields enables open extraction for that request even if the deployment's
-legacy-mode setting is otherwise disabled.
+The list guides both model extraction and recognition of explicit OCR labels.
+Uploads return `status` and a `fields` map keyed by the normalized requested names.
+A single match produces a string, repeated distinct values produce an array,
+and missing fields are omitted. Job results and upload webhooks use the same value format. Webhooks also carry
+version metadata. OCR geometry and validation evidence are used in memory while
+assembling the result.
 
-The envelope records `requested_fields`. `document.extracted_fields` maps each
-requested name to an array of matching, evidence-bearing Field objects; distinct
-values are preserved and aliases repeating the same value are deduplicated.
-An empty array means no matching value was found. `document.missing_fields` lists
-those names. `document.other_fields` contains discoveries not matched to the request.
-The original complete `document.fields` map remains available for existing clients.
-With an empty request list, all discoveries appear in `other_fields`.
+The batch pipeline can produce a detailed evidence envelope for offline review.
 
 Matching uses normalized label words plus a small set of explicit semantic aliases.
 For example, `complainant name` matches `name_of_complainant`, and `email id` matches
@@ -137,9 +133,7 @@ For example, `complainant name` matches `name_of_complainant`, and `email id` ma
 sender names/designations are also separate concepts; a signature is never an
 addressee merely because it is the clearest visible name. Unknown custom field
 names remain supported. Ambiguous broad requests such as `name` are left unresolved
-when multiple different roles match. Matching aliases are deduplicated between
-requested and other groups. The offline
-provider still cannot infer arbitrary semantic facts from narrative text.
+when multiple different roles match. Matching aliases are deduplicated. The offline provider still cannot infer arbitrary semantic facts from narrative text.
 
 Jobs remain keyed by the document's hash. The same file and equivalent field list
 reuse the latest saved result only when its `extraction_revision` is current.

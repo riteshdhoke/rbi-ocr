@@ -2,8 +2,8 @@
 
 OCR + extraction pipeline for RBI complaint email attachments: quality-gated ingestion,
 script-routed CPU OCR (PP-OCRv5/ONNX), line-level language ID, deterministic identifier
-validation, grounded SLM extraction (extractive only), entity-masked translation, and a
-versioned evidence-bearing JSON envelope.
+validation and grounded field extraction. Uploads return status and the requested
+values. The batch pipeline supports detailed evidence envelopes for offline review.
 
 - Specs: `design/` (PRD, BUILD-BRIEF, TEST-DATA-SPEC, design-review v2)
 - Plan & owner decisions: `PLAN.md`

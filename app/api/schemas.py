@@ -1,7 +1,6 @@
 """Request and response shapes for the HTTP surface.
 
-Uploads return a compact map of requested values. The job endpoint returns
-the original envelope for audit and review.
+Uploads and job results return requested values.
 """
 
 from __future__ import annotations
@@ -11,23 +10,13 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.contracts.envelope import ResultEnvelope
+from app.contracts.requested import RequestedValues
 
 __all__ = [
     "ErrorResponse",
     "HealthResponse",
     "JobResponse",
-    "SubmissionResponse",
 ]
-
-
-class SubmissionResponse(BaseModel):
-    """Requested values returned by ``POST /v1/documents``."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    status: str
-    fields: dict[str, str]
 
 
 class JobResponse(BaseModel):
@@ -47,7 +36,7 @@ class JobResponse(BaseModel):
     error_code: str | None = None
     #: Every version this job published, oldest first.
     versions: tuple[int, ...] = ()
-    result: ResultEnvelope | None = None
+    result: RequestedValues | None = None
 
 
 class ModelArtifactReport(BaseModel):

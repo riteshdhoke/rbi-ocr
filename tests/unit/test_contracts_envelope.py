@@ -418,7 +418,7 @@ def test_envelope_happy_path_and_json_round_trip(
     envelope = make_envelope()
     restored = ResultEnvelope.model_validate_json(envelope.model_dump_json())
     assert restored == envelope
-    assert restored.schema_version == SCHEMA_VERSION == "1.0.0"
+    assert restored.schema_version == SCHEMA_VERSION == "2.0.0"
 
 
 def test_schema_version_is_pinned(make_envelope: Callable[..., ResultEnvelope]) -> None:
@@ -537,7 +537,6 @@ def test_processing_stats_default_to_zero_not_none(
 ) -> None:
     stats: ProcessingStats = make_envelope().processing
     assert stats.pages_processed == 0
-    assert stats.stage_timings_ms == {}
 
 
 def test_full_envelope_serialises_to_json_safe_primitives(
@@ -558,7 +557,7 @@ def test_full_envelope_serialises_to_json_safe_primitives(
         )
     )
     payload = envelope.model_dump(mode="json")
-    assert payload["schema_version"] == "1.0.0"
+    assert payload["schema_version"] == "2.0.0"
     assert payload["document"]["complaint_summary"]["spans"][0]["text"]
     assert isinstance(payload["bounce_decision"]["decision"], str)
     assert ResultEnvelope.model_validate(payload) == envelope

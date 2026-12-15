@@ -56,8 +56,8 @@ from typing import Final, Self
 
 from prometheus_client import Counter, Histogram
 
-from app.contracts.envelope import ResultEnvelope
 from app.contracts.errors import ConfigurationError, WebhookDeliveryFailed
+from app.contracts.requested import PublishedResult, RequestedResult
 from app.settings import Settings, get_settings
 from app.storage.models import DeliveryStatus, WebhookDelivery
 from app.storage.repository import JobStore
@@ -110,7 +110,7 @@ _LATENCY = Histogram(
 # --------------------------------------------------------------------------- #
 
 
-def serialise_envelope(envelope: ResultEnvelope) -> bytes:
+def serialise_envelope(envelope: PublishedResult) -> bytes:
     """The exact bytes that get signed and sent.
 
     ``sort_keys`` and a fixed separator set make the body a pure function of the
@@ -119,8 +119,13 @@ def serialise_envelope(envelope: ResultEnvelope) -> bytes:
     values readable in the receiver's log instead of expanding every character
     to six bytes of escape.
     """
+    # Keep the delivery identity inside the signed body for deduplication.
+    include = (
+        {"status", "fields", "job_id", "result_version", "is_final"}
+        if isinstance(envelope, RequestedResult) else None
+    )
     return json.dumps(
-        envelope.model_dump(mode="json"),
+        envelope.model_dump(mode="json", include=include),
         sort_keys=True,
         ensure_ascii=False,
         separators=(",", ":"),
@@ -283,7 +288,7 @@ class WebhookDispatcher:
         self._stop = threading.Event()
 
     # ----------------------------------------------------------- publication
-    def publish(self, job_id: str, envelope: ResultEnvelope) -> WebhookDelivery | None:
+    def publish(self, job_id: str, envelope: PublishedResult) -> WebhookDelivery | None:
         """Sign and enqueue one ``result_version``; deliver per the mode.
 
         Returns ``None`` when delivery is not configured — that is the normal

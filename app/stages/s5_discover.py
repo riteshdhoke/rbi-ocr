@@ -14,13 +14,53 @@ from collections.abc import Mapping, Sequence
 
 from app.contracts.envelope import Evidence, Field, FieldFlag
 from app.contracts.ocr import OCRLine, OCRPage, TextSpan
-from app.field_selection import field_name, matches_field
+from app.field_selection import (
+    canonical_field,
+    field_name,
+    matches_field,
+    occurrence_base,
+)
+from app.stages.s5_evidence import field_from_spans
 from app.stages.s5_letter import discover_letter_fields
+from app.stages.s5_structured import (
+    VALUE_PATTERNS,
+    dated_spans,
+    labeled_case_spans,
+    structured_family,
+    structured_spans,
+    timestamp_spans,
+)
 
 # Separate multiple form cells only at explicit layout separators. A lone colon
 # inside a URL, time or value is not treated as a second label.
 _NUMBERED_LABEL = re.compile(r"^\s*\d+[.)]\s+([^:：]+)$")
 _CELL = re.compile(r"(?:^|[;\t]| {2,})([^:：\n;\t]{1,80})[:：]")
+
+_TYPED_LABEL = (
+    r"(?:(?:transaction|txn)\s+)?(?:time\s*stamp|date\s*(?:&|and|/)\s*time|time|date)"
+    r"|(?:neft\s+)?utr(?:\s*(?:no\b|number\b|#))?"
+    r"|(?:transaction\s+)?amount"
+    r"|(?:bank\s+)?(?:account|acct|a\s*/\s*c)(?:\s*(?:number\b|no\b|#))?"
+    r"|ifsc(?:\s+code)?"
+    r"|dated"
+)
+_INLINE_LABEL = re.compile(
+    rf"^\s*(?:\d+[.)]\s+)?({_TYPED_LABEL}|(?:subject|sub\.?|re)\s*(?=[:：–—-]))"
+    r"(?=\s|[.:：#–—-]|$)\.?\s*(?:[:：#–—-]\s*)?",
+    re.IGNORECASE,
+)
+_TYPED_CELL = re.compile(rf"(?<!\w)({_TYPED_LABEL})\.?\s*[:：]", re.IGNORECASE)
+
+
+def _cell_matches(text: str) -> list[re.Match[str]]:
+    matches = [
+        match for match in _CELL.finditer(text)
+        if any(char.isalpha() for char in match[1])
+    ]
+    for typed in _TYPED_CELL.finditer(text):
+        if not any(match.start() <= typed.start() < match.end() for match in matches):
+            matches.append(typed)
+    return sorted(matches, key=lambda match: match.start())
 
 
 def _same_row_value(label: OCRLine, value: OCRLine) -> bool:
@@ -41,6 +81,9 @@ def _same_row_value(label: OCRLine, value: OCRLine) -> bool:
 
 def add_discovered(fields: dict[str, Field], name: str, candidate: Field) -> None:
     """Keep distinct occurrences rather than discarding all but the best value."""
+    base = occurrence_base(name)
+    if base != name and base in fields and int(name[len(base) + 1:]) <= len(fields) + 1:
+        name = base
     key, occurrence = name, 2
     while key in fields:
         if fields[key].value == candidate.value:
@@ -68,6 +111,13 @@ def discover_fields(
         if field.source in {"lookup_table", "regex_validator"}
         for span in (field.evidence.spans or (field.evidence.span,))
     }
+    inline_spans = {
+        name: find_spans
+        for name, find_spans in (
+            ("case_id", labeled_case_spans), ("dated", dated_spans), ("timestamp", timestamp_spans)
+        )
+        if not requested_fields or any(matches_field(name, wanted) for wanted in requested_fields)
+    }
     for page in sorted(pages, key=lambda p: p.page_no):
         for name, candidate in discover_letter_fields(page, requested_fields=requested_fields).items():
             add_discovered(fields, name, candidate)
@@ -75,7 +125,26 @@ def discover_fields(
         for position, line in enumerate(lines):
             if line.confidence < 0.8:
                 continue
-            matches = list(_CELL.finditer(line.text))
+            for name, find_spans in inline_spans.items():
+                for start, end in find_spans(line.text):
+                    add_discovered(fields, name, field_from_spans(
+                        page, [TextSpan(line_index=line.line_index, start=start, end=end)],
+                        source="ocr_label", confidence=0.85,
+                    ))
+            matches = _cell_matches(line.text)
+            inline = _INLINE_LABEL.match(line.text)
+            if inline and not any(match.end() == inline.end() for match in matches):
+                name = field_name(inline[1])
+                family = structured_family(name)
+                if (
+                    not matches
+                    or family not in {"account_number", "ifsc_code"}
+                    or (
+                        family == structured_family(matches[0][1])
+                        and any(structured_spans(name, line.text[inline.end():]))
+                    )
+                ):
+                    matches = [inline, *(match for match in matches if match.start() >= inline.end())]
             if not matches:
                 numbered = _NUMBERED_LABEL.fullmatch(line.text)
                 if numbered:
@@ -97,10 +166,13 @@ def discover_fields(
                     and position + 1 < len(lines)
                     and (
                         _same_row_value(line, lines[position + 1])
-                        or any(
-                            matches_field(line.text, wanted)
-                            and matches_field(wanted, line.text)
-                            for wanted in requested_fields
+                        or (
+                            canonical_field(line.text) != "md_and_co"
+                            and any(
+                                matches_field(line.text, wanted)
+                                and matches_field(wanted, line.text)
+                                for wanted in requested_fields
+                            )
                         )
                     )
                 ):
@@ -139,7 +211,13 @@ def discover_fields(
                     ) <= max(height * 2, 20)
                     if (
                         following.confidence >= 0.8
-                        and not _CELL.search(following.text)
+                        and (
+                            not _cell_matches(following.text)
+                            or (
+                                structured_family(name) in VALUE_PATTERNS
+                                and any(structured_spans(name, following.text.lstrip()))
+                            )
+                        )
                         and not _NUMBERED_LABEL.fullmatch(following.text)
                         and (
                             _same_row_value(line, following)
@@ -153,21 +231,22 @@ def discover_fields(
                         end = len(source.text.rstrip())
                 if end <= start:
                     continue
-                candidate = Field(
-                    value=source.text[start:end],
-                    confidence=min(source.confidence, 0.85),
-                    source="ocr_label",
-                    validator_passed=None,
-                    evidence=Evidence(
-                        page_no=page.page_no,
-                        bbox=list(source.bbox),
-                        span=TextSpan(
-                            line_index=source.line_index, start=start, end=end
+                for left, right in structured_spans(name, source.text[start:end]):
+                    candidate = Field(
+                        value=source.text[start + left : start + right],
+                        confidence=min(source.confidence, 0.85),
+                        source="ocr_label",
+                        validator_passed=None,
+                        evidence=Evidence(
+                            page_no=page.page_no,
+                            bbox=list(source.bbox),
+                            span=TextSpan(
+                                line_index=source.line_index, start=start + left, end=start + right
+                            ),
                         ),
-                    ),
-                    flags=(FieldFlag.HANDWRITTEN_SOURCE,)
-                    if source.is_handwritten
-                    else (),
-                )
-                add_discovered(fields, name, candidate)
+                        flags=(FieldFlag.HANDWRITTEN_SOURCE,)
+                        if source.is_handwritten
+                        else (),
+                    )
+                    add_discovered(fields, name, candidate)
     return fields

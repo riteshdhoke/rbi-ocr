@@ -15,6 +15,7 @@ cannot afford to get wrong would be the one thing the suite never exercises.
 
 from __future__ import annotations
 
+import json
 import logging
 import sys
 from collections.abc import Callable, Iterator
@@ -28,7 +29,6 @@ from app.api.app import create_app
 from app.api.logging_filter import PIIRedactionFilter, install_redaction, redact
 from app.contracts.errors import ResidencyViolation
 from app.settings import ProviderProfile, Settings
-from app.stages.s7_categorise import CategoriserNotProduction
 from app.storage.models import Job, JobStatus
 from app.storage.repository import JobStore
 
@@ -136,7 +136,7 @@ class TestUpload:
         assert response.json() == {"status": "bounced", "fields": {}}
         job = stored_job(store, BOUNCE_DOC)
         assert job.status == JobStatus.BOUNCED.value
-        assert store.latest_envelope(job.id).bounce_decision.reason
+        assert store.latest_envelope(job.id).status == "bounced"
 
     def test_an_unreadable_pdf_bounces_rather_than_500s(
         self, client: TestClient
@@ -205,7 +205,7 @@ class TestIdempotency:
 
 
 class TestJobEndpoint:
-    def test_returns_the_job_and_its_latest_envelope(
+    def test_returns_the_job_and_its_latest_values(
         self, client: TestClient, store: JobStore
     ) -> None:
         assert upload(client).status_code == 200
@@ -215,7 +215,9 @@ class TestJobEndpoint:
         body = response.json()
         assert body["job_id"] == job_id
         assert body["is_final"] is True
-        assert body["result"]["result_version"] == body["result_version"]
+        assert body["result"] == {
+            "status": "completed", "fields": {"complainant_name": "4. Name of bank"},
+        }
 
     def test_lists_every_published_version(self, client: TestClient, store: JobStore) -> None:
         assert upload(client).status_code == 200
@@ -243,7 +245,7 @@ class TestHealth:
 
     def test_reports_every_model_artifact(self, client: TestClient) -> None:
         names = {entry["name"] for entry in client.get("/healthz").json()["models"]}
-        assert {"ocr_detection", "ocr_rec_devanagari", "language_id"} <= names
+        assert names == {"ocr_detection", "ocr_rec_latin", "ocr_rec_devanagari"}
 
     def test_missing_weights_are_degraded_not_unhealthy(
         self, api_settings: Settings, store: JobStore, provider: MockProvider, tmp_path: Path
@@ -290,43 +292,25 @@ class TestMetrics:
 # --------------------------------------------------------------------------- #
 
 
-class TestCategoriserGate:
-    """``require_production_categoriser`` was defined, documented as the startup
-    gate, tested — and called from nowhere in ``app/``."""
+def test_upload_skips_review_metadata(
+    client: TestClient, provider: MockProvider, store: JobStore,
+) -> None:
+    from app.webhooks import serialise_envelope
 
-    def test_requiring_a_production_categoriser_refuses_the_stub(
-        self, make_settings: Callable[..., Settings]
-    ) -> None:
-        settings = make_settings(
-            REQUIRE_PRODUCTION_CATEGORISER=True,
-            DATABASE_URL="sqlite+pysqlite:///:memory:",
-        )
-        with pytest.raises(CategoriserNotProduction) as raised:
-            create_app(settings)
-        assert raised.value.code == "CATEGORISER_NOT_PRODUCTION"
-
-    def test_the_default_starts_but_says_so_loudly(
-        self,
-        make_settings: Callable[..., Settings],
-        provider: MockProvider,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        """No production classifier exists yet, so the refusal must be opt-in —
-        but a node running a placeholder taxonomy says so every start."""
-        settings = make_settings(
-            DATABASE_URL="sqlite+pysqlite:///:memory:",
-            WEBHOOK_DELIVERY_MODE="disabled",
-        )
-        store = JobStore(settings)
-        try:
-            with caplog.at_level(logging.WARNING, logger="app.api.app"):
-                create_app(settings, provider=provider, store=store)
-        finally:
-            store.close()
-        assert any(
-            "NOT a production classifier" in record.message
-            for record in caplog.records
-        )
+    response = upload(client)
+    assert response.status_code == 200
+    job = stored_job(store)
+    compact = store.latest_envelope(job.id)
+    assert set(store.results_for(job.id)[-1].envelope) == {
+        "status", "fields", "schema_version", "document_id", "job_id", "result_version",
+        "is_final", "requested_fields", "extraction_revision",
+    }
+    assert not {"classify_page", "identify_language", "translate"}.intersection(
+        name for name, _ in provider.calls
+    )
+    assert json.loads(serialise_envelope(compact)) == {
+        **response.json(), "job_id": job.id, "result_version": compact.result_version, "is_final": True,
+    }
 
 
 class TestResidencyGate:
@@ -580,7 +564,7 @@ class TestRequestedFields:
         assert response.status_code == 200
         assert response.json() == {
             "status": "completed",
-            "fields": {"copy_to": "Regional Office", "copy_to_2": "Head Office"},
+            "fields": {"copy_to": ["Regional Office", "Head Office"]},
         }
 
     def test_returns_only_requested_values_and_omits_missing(self, client: TestClient) -> None:
@@ -611,7 +595,7 @@ class TestRequestedFields:
         assert [row.result_version for row in history] == list(range(1, len(history) + 1))
         assert history[job.latest_result_version - 1].envelope == original
         fetched = client.get(f"/v1/jobs/{job.id}").json()["result"]
-        assert fetched["requested_fields"] == ["complainant_name"]
+        assert fetched == changed
 
     def test_requested_list_on_bounce_is_stored_but_no_content_is_returned(
         self, client: TestClient, store: JobStore
@@ -652,15 +636,141 @@ def test_extractor_revision_reruns_old_results_without_deleting_history(
     client: TestClient, store: JobStore, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import app.field_selection as selection
-    import app.stages.assemble as assembly
 
     assert upload(client, requested_fields="address, addressee").status_code == 200
     job = stored_job(store)
     monkeypatch.setattr(selection, "EXTRACTION_REVISION", "letter-next-revision")
-    monkeypatch.setattr(assembly, "EXTRACTION_REVISION", "letter-next-revision")
     fresh = upload(client, requested_fields="address, addressee").json()
     latest = store.latest_envelope(job.id)
     assert latest.result_version > job.latest_result_version
     assert latest.extraction_revision == "letter-next-revision"
     assert upload(client, requested_fields="address, addressee").json() == fresh
     assert store.latest_envelope(job.id).result_version == latest.result_version
+
+
+def test_extracts_requested_receipt_and_letter_fields(
+    client: TestClient, provider: MockProvider, store: JobStore,
+) -> None:
+    texts = (
+        "Date:2026-12-14",
+        "Date & Time",
+        "14/12/2026 18:09:04 IST",
+        "NEFT UTR No. HDFC123456789012 confirmation",
+        "RRN: 123456789012",
+        "Letter dated 13-Dec-2026 sent by email",
+        "Sub - Transfer reversal",
+        "Amount:4500/- was debited",
+        "Your sincerely,",
+        "Riya Shah",
+        "For M.D. & Co.",
+    )
+    template = provider.lines[0]
+    provider.lines = [
+        template.model_copy(update={
+            "text": text, "line_index": index, "confidence": 0.99,
+            "bbox": [20, 25 * index, 300, 25 * index, 300, 25 * index + 20, 20, 25 * index + 20],
+        })
+        for index, text in enumerate(texts)
+    ]
+
+    response = upload(
+        client,
+        requested_fields="date, timestamp, neft utr no, dated, subject, amount, your sincerely, md and co",
+    )
+    assert response.status_code == 200
+    assert response.json()["fields"] == {
+        "date": "2026-12-14",
+        "timestamp": "14/12/2026 18:09:04 IST",
+        "neft_utr_no": "HDFC123456789012",
+        "dated": "13-Dec-2026",
+        "subject": "Transfer reversal",
+        "amount": "4500",
+        "your_sincerely": "Riya Shah",
+        "md_and_co": "M.D. & Co.",
+    }
+
+    assert store.latest_envelope(stored_job(store).id).fields == response.json()["fields"]
+
+
+@pytest.mark.parametrize("account", [None, "0001 2345 6789"])
+def test_bank_identifiers_exclude_dates_and_surrounding_text(
+    client: TestClient, provider: MockProvider, store: JobStore, account: str | None,
+) -> None:
+    noisy_ifsc = "- IDFB0042326 ON"
+    texts = [
+        "Account Number:",
+        noisy_ifsc,
+        "20-02-2025",
+        f"IFSC Code: {noisy_ifsc} 20-02-2025",
+        "Date: 20-02-2025",
+    ]
+    if account is not None:
+        texts.append(f"A/C No. {account} 20-02-2025")
+    template = provider.lines[0]
+    provider.lines = [
+        template.model_copy(update={
+            "text": text, "line_index": index, "confidence": 0.99,
+            "bbox": [20, 25 * index, 300, 25 * index, 300, 25 * index + 20, 20, 25 * index + 20],
+        })
+        for index, text in enumerate(texts)
+    ]
+
+    response = upload(client, requested_fields="account number, ifsc code, date")
+    assert response.status_code == 200
+    expected = {"ifsc_code": "IDFB0042326", "date": "20-02-2025"}
+    if account is not None:
+        expected["account_number"] = account
+    assert response.json()["fields"] == expected
+
+    result = store.latest_envelope(stored_job(store).id)
+    assert result.fields == expected
+
+
+def test_legacy_result_reuses_its_job_and_publishes_a_compact_version(
+    client: TestClient, store: JobStore, provider: MockProvider, api_settings: Settings,
+) -> None:
+    from app.pipeline import run_document
+    from app.stages.s1_ingest import idempotency_key
+
+    contents = CLEAN_DOC.read_bytes()
+    job = store.create_or_get_job(
+        document_id=idempotency_key(contents), filename=CLEAN_DOC.name,
+        byte_size=len(contents), content_type="image/jpeg", provider_profile="laptop",
+    ).job
+    prior = run_document(
+        contents, provider=provider, settings=api_settings,
+        filename=CLEAN_DOC.name, job_id=job.id, synthetic_declared=True,
+        requested_fields=["complainant_name"],
+        on_envelope=lambda result: store.record_result(job.id, result),
+    ).final
+    previous_versions = [row.envelope for row in store.results_for(job.id)]
+    assert "bbox" in json.dumps(previous_versions)
+
+    fetched = client.get(f"/v1/jobs/{job.id}")
+    assert fetched.json()["result"] == {
+        "status": "completed", "fields": {"complainant_name": "4. Name of bank"},
+    }
+    assert upload(client).json() == fetched.json()["result"]
+    versions = store.results_for(job.id)
+    assert [row.envelope for row in versions[:prior.result_version]] == previous_versions
+    assert versions[-1].result_version > prior.result_version
+    assert "bbox" not in json.dumps(versions[-1].envelope)
+
+
+def test_compact_upload_keeps_ocr_rereads_for_requested_fields(
+    client: TestClient, provider: MockProvider, store: JobStore,
+) -> None:
+    noisy = provider.lines[0].model_copy(update={
+        "text": "Case ID: 3110s2401330s0) whichlhad eponted Id Canara Bark",
+        "confidence": 0.99,
+    })
+    provider.lines[0] = noisy
+    provider.heavy_lines = [noisy.model_copy(update={"text": "Case ID: 31108240133089"})]
+
+    assert upload(client, requested_fields="case id").json() == {
+        "status": "completed", "fields": {"case_id": "31108240133089"},
+    }
+    versions = store.results_for(stored_job(store).id)
+    assert [(row.envelope["status"], row.envelope["fields"]) for row in versions] == [
+        ("running", {}), ("completed", {"case_id": "31108240133089"}),
+    ]

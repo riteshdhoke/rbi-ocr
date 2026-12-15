@@ -402,7 +402,7 @@ class Prediction:
     doc_id: str
     lines: list[PredLine] = dc_field(default_factory=list)
     has_lines_block: bool = False
-    fields: dict[str, dict] = dc_field(default_factory=dict)
+    fields: list[tuple[str, dict]] = dc_field(default_factory=list)
     has_fields_block: bool = False
     quality_verdict: str | None = None
     escalated: bool | None = None
@@ -568,8 +568,7 @@ def validate_prediction(payload: Any, expected_doc_id: str) -> list[str]:
         if not isinstance(fields, dict):
             errors.append("fields is not an object")
         else:
-            for name, spec in fields.items():
-                where = f"fields[{name!r}]"
+            for _, spec, where in _field_entries(fields):
                 if not isinstance(spec, dict):
                     errors.append(f"{where} is not an object (bare values are an intermediate form)")
                     continue
@@ -613,6 +612,15 @@ def validate_prediction(payload: Any, expected_doc_id: str) -> list[str]:
     return errors
 
 
+def _field_entries(fields):
+    for name, entry in fields.items():
+        if isinstance(entry, list) and entry:
+            for index, value in enumerate(entry):
+                yield name, value, f"fields[{name!r}][{index}]"
+        else:
+            yield name, entry, f"fields[{name!r}]"
+
+
 def parse_prediction(payload: Any, doc_id: str) -> Prediction:
     """Best-effort read of a prediction payload; never raises on shape."""
     pred = Prediction(doc_id=doc_id)
@@ -631,11 +639,11 @@ def parse_prediction(payload: Any, doc_id: str) -> Prediction:
     fields = payload.get("fields")
     if isinstance(fields, dict):
         pred.has_fields_block = True
-        for name, spec in fields.items():
+        for name, spec, _ in _field_entries(fields):
             if isinstance(spec, dict):
-                pred.fields[str(name)] = spec
+                pred.fields.append((str(name), spec))
             elif isinstance(spec, str):
-                pred.fields[str(name)] = {"value": spec, "source": "unspecified"}
+                pred.fields.append((str(name), {"value": spec, "source": "unspecified"}))
 
     quality = payload.get("quality")
     if isinstance(quality, dict) and isinstance(quality.get("verdict"), str):
@@ -1073,7 +1081,7 @@ def evaluate(
             # (so recall pays). Tracking only "was it claimed" would let a pipeline hide
             # every miss behind a confident wrong answer.
             hit_names: set[str] = set()
-            for raw_name, spec in pred.fields.items():
+            for raw_name, spec in pred.fields:
                 # The envelope's vocabulary, mapped onto the corpus's. Reporting is keyed
                 # on the corpus name so TP/FP/FN line up with gt_occurrences.
                 name = ENVELOPE_FIELD_ALIASES.get(raw_name, raw_name)
@@ -1085,10 +1093,11 @@ def evaluate(
                 ref = reference.get(name)
                 accepted = ref.accepted if ref is not None else set()
                 if candidates & accepted:
-                    hit_names.add(name)
-                    field_by_name[name].tp += 1
-                    field_by_source[source].tp += 1
-                    field_by_cell[(name, source)].tp += 1
+                    if name not in hit_names:
+                        hit_names.add(name)
+                        field_by_name[name].tp += 1
+                        field_by_source[source].tp += 1
+                        field_by_cell[(name, source)].tp += 1
                 else:
                     field_by_name[name].fp += 1
                     field_by_source[source].fp += 1

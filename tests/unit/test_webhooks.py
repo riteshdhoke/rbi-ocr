@@ -241,6 +241,28 @@ class TestDelivery:
             now=int(headers[TIMESTAMP_HEADER]),
         )
 
+    def test_requested_values_and_delivery_identity_are_signed(
+        self, store: JobStore, webhook_settings: Settings, job_id: str,
+    ) -> None:
+        import json
+
+        from app.contracts.requested import RequestedResult
+
+        result = RequestedResult(
+            status="completed", fields={"date": "20-02-2025"},
+            document_id=DOC, job_id=job_id, result_version=1, is_final=True,
+            requested_fields=("date",), extraction_revision="test",
+        )
+        transport = RecordingTransport()
+        WebhookDispatcher(store, webhook_settings, transport=transport).publish(job_id, result)
+        _url, body, headers = transport.calls[0]
+        timestamp = int(headers[TIMESTAMP_HEADER])
+        assert verify_signature(SECRET, body, timestamp, headers[SIGNATURE_HEADER], now=timestamp)
+        assert json.loads(body) == {
+            "status": "completed", "fields": {"date": "20-02-2025"},
+            "job_id": job_id, "result_version": 1, "is_final": True,
+        }
+
     def test_each_result_version_is_its_own_delivery(
         self, store: JobStore, webhook_settings: Settings, job_id: str
     ) -> None:

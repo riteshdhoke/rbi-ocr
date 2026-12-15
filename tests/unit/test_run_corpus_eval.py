@@ -166,7 +166,6 @@ def fake_result(
         escalated: bool = False,
         verdict: str = "accept",
         fields: dict[str, Any] | None = None,
-        warnings: tuple[str, ...] = (),
     ) -> Any:
         from app.contracts.envelope import ProcessingStats, QualityVerdict
 
@@ -190,11 +189,8 @@ def fake_result(
                 ),
             ),
             escalation_flag=escalated,
-            warnings=warnings,
             processing=ProcessingStats(
-                duration_ms=1234.5,
                 pages_processed=1,
-                stage_timings_ms={"s4_ocr": 812.0, "s4_ocr:p1": 812.0},
             ),
         )
         outcome = SimpleNamespace(
@@ -355,12 +351,6 @@ class TestPredictionSchema:
             ),
         )
         assert tool.document_quality(envelope)["verdict"] == "bounce"
-
-    def test_timings_carry_an_end_to_end_total_for_the_latency_target(
-        self, tool: ModuleType, fake_result: Any
-    ) -> None:
-        payload = tool.prediction_from_result("d", fake_result())
-        assert payload["timings_ms"]["e2e_total"] == pytest.approx(1234.5)
 
     def test_escalation_reason_is_only_set_when_a_page_actually_escalated(
         self, tool: ModuleType, fake_result: Any
@@ -575,79 +565,6 @@ class TestSweepMechanics:
             run_document=lambda p, **k: fake_result(),
         )
         assert resets == [d.doc_id for d in documents]
-
-    def test_a_schema_failure_does_not_swap_the_model(
-        self, tool: ModuleType, corpus: Path, tmp_path: Path, settings: Any, fake_result: Any
-    ) -> None:
-        """0.56 schema validity is the *measured* behaviour of the default SLM.
-
-        Treating a run of invalid answers as an outage would swap the model
-        mid-sweep and quietly change what the report is about.
-        """
-        remote = SimpleNamespace(
-            slm_model="google/gemma-3-4b-it",
-            budget=SimpleNamespace(used=0),
-            reset_budget=lambda job_id=None: None,
-        )
-        config = tool.RunConfig(
-            corpus_dir=corpus, out_dir=tmp_path / "out", limit=6, doc_timeout_s=0
-        )
-        documents = tool.select_corpus_documents(config)
-        outcome = tool.run_sweep(
-            config,
-            provider=SimpleNamespace(remote=remote),
-            settings=settings,
-            documents=documents,
-            run_document=lambda p, **k: fake_result(
-                warnings=("slm_unavailable:PROVIDER_RESPONSE_INVALID",)
-            ),
-        )
-        assert outcome.slm_model_switched_to is None
-        assert remote.slm_model == "google/gemma-3-4b-it"
-
-    def test_a_sustained_outage_swaps_to_the_configured_fallback(
-        self, tool: ModuleType, corpus: Path, tmp_path: Path, settings: Any, fake_result: Any
-    ) -> None:
-        remote = SimpleNamespace(
-            slm_model=settings.SLM_MODEL,
-            budget=SimpleNamespace(used=0),
-            reset_budget=lambda job_id=None: None,
-        )
-        config = tool.RunConfig(
-            corpus_dir=corpus,
-            out_dir=tmp_path / "out",
-            limit=6,
-            doc_timeout_s=0,
-            slm_failures_before_fallback=3,
-        )
-        documents = tool.select_corpus_documents(config)
-        outcome = tool.run_sweep(
-            config,
-            provider=SimpleNamespace(remote=remote),
-            settings=settings,
-            documents=documents,
-            run_document=lambda p, **k: fake_result(
-                warnings=("slm_unavailable:PROVIDER_UNAVAILABLE",)
-            ),
-        )
-        assert outcome.slm_model_switched_to == settings.SLM_MODEL_FALLBACK
-        assert remote.slm_model == settings.SLM_MODEL_FALLBACK
-        assert "outage" in (outcome.slm_switch_reason or "")
-
-    @pytest.mark.parametrize(
-        ("warning", "expected"),
-        [
-            ("slm_unavailable:PROVIDER_UNAVAILABLE", ["PROVIDER_UNAVAILABLE"]),
-            ("slm_unavailable:PROVIDER_RATE_LIMITED", ["PROVIDER_RATE_LIMITED"]),
-            ("slm_unavailable:PROVIDER_RESPONSE_INVALID", []),
-            ("slm_unavailable:PROVIDER_ERROR", []),
-            ("tier2_failed:page=1:reason=x", []),
-        ],
-    )
-    def test_only_outage_codes_arm_the_fallback(
-        self, tool: ModuleType, warning: str, expected: list[str]
-    ) -> None:
-        assert tool.slm_outage_codes([warning]) == expected
 
     def test_no_slm_refuses_every_remote_method_and_forwards_the_rest(
         self, tool: ModuleType

@@ -83,6 +83,7 @@ from app.contracts.ocr import (
 from app.settings import Settings, get_settings
 from app.stages.s5_evidence import ground_multiline
 from app.stages.s5_letter import conflicting_letter_role
+from app.stages.s5_structured import VALUE_PATTERNS, structured_family
 from app.stages.s5_validators import normalise_digits
 
 __all__ = [
@@ -686,7 +687,7 @@ def apply_grounding_gate(
         result = ground_value(
             raw.value,
             page.lines,
-            max_distance=budget,
+            max_distance=0 if structured_family(name) in VALUE_PATTERNS else budget,
             preferred_line_indices=raw.line_indices,
         )
         if not result.grounded or result.line_index is None:

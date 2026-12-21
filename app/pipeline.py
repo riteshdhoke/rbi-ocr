@@ -494,7 +494,7 @@ def run_document(
     published: list[PublishedResult] = []
 
     def compact_result(
-        status: str, fields: dict[str, str | list[str]], *, is_final: bool,
+        status: str, fields: dict[str, str | list[str] | None], *, is_final: bool,
     ) -> RequestedResult:
         return RequestedResult(
             document_id=document_id,
@@ -522,7 +522,9 @@ def run_document(
 
     def publish_bounce(decision: BounceDecision, pages: Sequence[PageOutcome] = ()) -> None:
         if compact:
-            publish(compact_result("bounced", {}, is_final=True))
+            publish(compact_result(
+                "bounced", {name: None for name in requested_fields}, is_final=True
+            ))
         else:
             publish(_bounce_envelope(
                 document_id=document_id, job_id=job_id, settings=active,

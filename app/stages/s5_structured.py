@@ -44,8 +44,10 @@ _DATE_FIELDS = {"date", "dated", "complaint_date", "transaction_date"}
 _REFERENCE_FIELDS = {"neft_utr_no", "transaction_reference"}
 _BANK_IDENTIFIERS = {"account_number", "ifsc_code"}
 VALUE_PATTERNS = (
-    {"case_id", "email", "timestamp", "amount"} | _DATE_FIELDS | _REFERENCE_FIELDS | _BANK_IDENTIFIERS
+    {"case_id", "email", "timestamp", "amount", "currency"}
+    | _DATE_FIELDS | _REFERENCE_FIELDS | _BANK_IDENTIFIERS
 )
+_CURRENCY_CODE = re.compile(r"[A-Za-z]{3}(?![A-Za-z])")
 
 
 def structured_family(name: str) -> str:
@@ -56,6 +58,12 @@ def structured_family(name: str) -> str:
     if family in _BANK_IDENTIFIERS:
         return family
     tokens = set(field_name(base).split("_"))
+    if "currency" in tokens:
+        return "currency"
+    # Custom labels such as ``date of birth`` and ``filing date`` still have a
+    # recognizable value type even though their names are open vocabulary.
+    if "date" in tokens or "dated" in tokens:
+        return "timestamp" if tokens.intersection({"time", "timestamp"}) else "date"
     if "ifsc" in tokens and not tokens.intersection({"name", "address"}):
         return "ifsc_code"
     if tokens.intersection({"number", "no", "num"}) and (
@@ -110,8 +118,12 @@ def timestamp_spans(text: str) -> Iterator[tuple[int, int]]:
 def structured_spans(name: str, text: str) -> Iterator[tuple[int, int]]:
     family = structured_family(name)
     if family in _DATE_FIELDS:
-        for match in _dates_at_start(text):
-            yield match.span()
+        # OCR may retain a wrapper around the value, e.g. ``(21/12/1999)``.
+        # Skip only leading presentation characters and keep the original
+        # offsets so evidence still points into the untouched OCR.
+        leading = len(text) - len(text.lstrip(" \t([{\"'"))
+        for match in _dates_at_start(text[leading:]):
+            yield leading + match.start(), leading + match.end()
             break
     elif family == "timestamp":
         end = _timestamp_end(text)
@@ -122,6 +134,11 @@ def structured_spans(name: str, text: str) -> Iterator[tuple[int, int]]:
         if match:
             end = match.end("mult") if match.group("mult") else match.end("num")
             yield 0, end
+    elif family == "currency":
+        leading = len(text) - len(text.lstrip(" \t([{\"'"))
+        match = _CURRENCY_CODE.match(text, leading)
+        if match:
+            yield match.span()
     elif family in _REFERENCE_FIELDS:
         match = _REFERENCE.match(text)
         if (

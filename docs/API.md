@@ -18,7 +18,7 @@ to 4,096 characters. Use descriptive names matching document labels.
 The upload response contains `status` and `fields`. Field keys use the normalized
 requested names. A single value is a string in the original script. Several
 distinct values for one field form a JSON array in document order, for example
-`{"email":["a@example.in","b@example.in"]}`. Missing fields are omitted. A bounced document returns `{"status":"bounced","fields":{}}`.
+`{"email":["a@example.in","b@example.in"]}`. Requested fields with no extracted value are returned as `null`. A bounced document returns each requested field with a `null` value, for example `{"status":"bounced","fields":{"bank_name":null}}`.
 
 Missing or empty lists return HTTP 422 before extraction. Resubmitting the same
 bytes and an equivalent list reuses the stored extraction. Changing the list runs

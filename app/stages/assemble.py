@@ -424,7 +424,7 @@ def assemble_requested_values(
     requested_fields: Sequence[str],
     validator_report: ValidatorReport,
     settings: Settings,
-) -> dict[str, str | list[str]]:
+) -> dict[str, str | list[str] | None]:
     """Ground and group requested values without building a review envelope."""
     gate_results = [
         apply_grounding_gate(raw, page, settings=settings) for page, raw in pages
@@ -436,7 +436,9 @@ def assemble_requested_values(
     )
     groups = group_fields(fields, requested_fields)
     selected, _, _ = partition_fields(groups, requested_fields)
-    values = native_values(selected)
+    values: dict[str, str | list[str] | None] = native_values(selected)
+    for requested in requested_fields:
+        values.setdefault(requested, None)
     if SUMMARY_FIELD_NAME in requested_fields:
         summary = build_complaint_summary(
             [(result.page_no, result.summary_line_indices) for result in gate_results],

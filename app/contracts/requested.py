@@ -19,7 +19,7 @@ class RequestedValues(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     status: str
-    fields: dict[str, str | list[str]]
+    fields: dict[str, str | list[str] | None]
 
 
 class RequestedResult(RequestedValues):
@@ -38,12 +38,13 @@ class RequestedResult(RequestedValues):
     def _status_matches_finality(self) -> Self:
         if self.is_final == (self.status == "running"):
             raise ValueError("Only a running extraction can publish an interim result")
-        if self.status == "bounced" and self.fields:
-            raise ValueError("A bounced extraction has no field values")
+        if self.status == "bounced" and any(value is not None for value in self.fields.values()):
+            raise ValueError("A bounced extraction cannot contain field values")
         return self
 
     def values(self, *, status: str | None = None) -> RequestedValues:
-        return RequestedValues(status=self.status if status is None else status, fields=self.fields)
+        fields = _include_missing(self.fields, self.requested_fields)
+        return RequestedValues(status=self.status if status is None else status, fields=fields)
 
 
 PublishedResult = ResultEnvelope | RequestedResult
@@ -67,8 +68,21 @@ def native_values(groups: Mapping[str, Sequence[Field]]) -> dict[str, str | list
     return fields
 
 
+def _include_missing(
+    fields: Mapping[str, str | list[str] | None], requested_fields: Sequence[str]
+) -> dict[str, str | list[str] | None]:
+    """Return every requested key, using JSON null when no value was found."""
+    result = dict(fields)
+    for name in requested_fields:
+        result.setdefault(name, None)
+    return result
+
+
 def public_result(result: PublishedResult, *, status: str) -> RequestedValues:
     if isinstance(result, RequestedResult):
         return result.values(status=status)
     fields = native_values(result.document.extracted_fields) if result.document is not None else {}
-    return RequestedValues(status=status, fields=fields)
+    return RequestedValues(
+        status=status,
+        fields=_include_missing(fields, result.requested_fields),
+    )

@@ -400,7 +400,9 @@ class JobStore:
             )
             if row is None:
                 return None
-            if row.schema_version == REQUESTED_SCHEMA_VERSION:
+            # Compact and detailed results both use 2.0.0. Route each through
+            # its own validation before exposing stored values to clients.
+            if row.schema_version == REQUESTED_SCHEMA_VERSION and "fields" in row.envelope:
                 return RequestedResult.model_validate(row.envelope)
             if row.schema_version == SCHEMA_VERSION:
                 return ResultEnvelope.model_validate(row.envelope)

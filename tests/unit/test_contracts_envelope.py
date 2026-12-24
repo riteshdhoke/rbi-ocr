@@ -423,7 +423,7 @@ def test_envelope_happy_path_and_json_round_trip(
 
 def test_schema_version_is_pinned(make_envelope: Callable[..., ResultEnvelope]) -> None:
     with pytest.raises(ValidationError):
-        make_envelope(schema_version="2.0.0")
+        make_envelope(schema_version="3.0.0")
 
 
 def test_result_version_starts_at_one(

@@ -5,12 +5,14 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Literal, Self
 
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 from pydantic import Field as ModelField
 
 from app.contracts.envelope import Field, ResultEnvelope
+from app.output_safety import is_safe_text
 
-REQUESTED_SCHEMA_VERSION = "2.0.0"
+REQUESTED_SCHEMA_VERSION: Literal["2.0.0"] = "2.0.0"
+FieldValue = str | list[str] | None
 
 
 class RequestedValues(BaseModel):
@@ -19,7 +21,23 @@ class RequestedValues(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     status: str
-    fields: dict[str, str | list[str] | None]
+    fields: dict[str, FieldValue]
+
+    @field_validator("fields")
+    @classmethod
+    def _safe_fields(cls, fields: dict[str, FieldValue]) -> dict[str, FieldValue]:
+        """Also protect stored results created before publication checks existed."""
+        result: dict[str, FieldValue] = {}
+        for name, raw in fields.items():
+            if not is_safe_text(name):
+                continue
+            candidates = raw if isinstance(raw, list) else [raw]
+            safe = [
+                value for value in dict.fromkeys(candidates)
+                if value is not None and is_safe_text(value)
+            ]
+            result[name] = safe[0] if len(safe) == 1 else safe or None
+        return result
 
 
 class RequestedResult(RequestedValues):
@@ -40,11 +58,11 @@ class RequestedResult(RequestedValues):
             raise ValueError("Only a running extraction can publish an interim result")
         if self.status == "bounced" and any(value is not None for value in self.fields.values()):
             raise ValueError("A bounced extraction cannot contain field values")
+        self.fields = _include_missing(self.fields, self.requested_fields)
         return self
 
     def values(self, *, status: str | None = None) -> RequestedValues:
-        fields = _include_missing(self.fields, self.requested_fields)
-        return RequestedValues(status=self.status if status is None else status, fields=fields)
+        return RequestedValues(status=self.status if status is None else status, fields=self.fields)
 
 
 PublishedResult = ResultEnvelope | RequestedResult
@@ -72,10 +90,7 @@ def _include_missing(
     fields: Mapping[str, str | list[str] | None], requested_fields: Sequence[str]
 ) -> dict[str, str | list[str] | None]:
     """Return every requested key, using JSON null when no value was found."""
-    result = dict(fields)
-    for name in requested_fields:
-        result.setdefault(name, None)
-    return result
+    return {name: fields.get(name) for name in requested_fields if is_safe_text(name)}
 
 
 def public_result(result: PublishedResult, *, status: str) -> RequestedValues:

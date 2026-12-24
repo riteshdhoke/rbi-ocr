@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Literal
 
 from app.contracts.envelope import Evidence, Field, FieldFlag, FieldSource
 from app.contracts.ocr import OCRPage, RawField, TextSpan, bbox_from_xyxy
@@ -15,6 +16,7 @@ def field_from_spans(
     source: FieldSource,
     confidence: float | None = None,
     review: bool = False,
+    separator: Literal["\n", " "] = "\n",
 ) -> Field:
     if not spans:
         raise ValueError("At least one source span is required")
@@ -30,7 +32,7 @@ def field_from_spans(
     if review or any(line.confidence < 0.85 for line in lines):
         flags.append(FieldFlag.LOW_CONFIDENCE)
     return Field(
-        value="\n".join(parts),
+        value=separator.join(parts),
         source=source,
         validator_passed=None,
         confidence=min(

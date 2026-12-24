@@ -120,8 +120,10 @@ snake_case, deduplicated and sorted; empty CSV entries are ignored. The input ha
 
 The list guides both model extraction and recognition of explicit OCR labels.
 Uploads return `status` and a `fields` map keyed by the normalized requested names.
-A single match produces a string, repeated distinct values produce an array,
-and missing fields are omitted. Job results and upload webhooks use the same value format. Webhooks also carry
+Publication checks in `app/output_safety.py` discard unsafe candidates without
+rewriting OCR evidence. One remaining value produces a string, distinct repeated
+values produce an array, and missing or entirely rejected fields return `null`.
+Job results and upload webhooks use the same value format. Webhooks also carry
 version metadata. OCR geometry and validation evidence are used in memory while
 assembling the result.
 

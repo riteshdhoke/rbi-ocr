@@ -94,6 +94,7 @@ from app.field_selection import (
     matches_field,
     partition_fields,
 )
+from app.output_safety import is_safe_text
 from app.settings import Settings, get_settings
 from app.stages.s5_discover import add_discovered, discover_fields
 from app.stages.s5_slm import RejectedField, SLMPageResult, apply_grounding_gate
@@ -327,10 +328,11 @@ def build_complaint_summary(
                     text=line.text,
                 )
             )
-    if not spans:
+    text = separator.join(span.text for span in spans)
+    if not is_safe_text(text):
         return None
     return ComplaintSummary(
-        text=separator.join(span.text for span in spans),
+        text=text,
         spans=tuple(spans),
         separator=separator,
     )
@@ -595,9 +597,10 @@ def assemble_envelope(
 
 def _warning_for(rejected: RejectedField) -> str:
     """Return a safe warning code for a value rejected by grounding."""
+    name = rejected.name if is_safe_text(rejected.name) else "invalid"
     return (
         f"{GROUNDING_WARNING_PREFIX}:page={rejected.page_no}"
-        f":field={rejected.name}:reason={rejected.reason}"
+        f":field={name}:reason={rejected.reason}"
     )
 
 

@@ -743,6 +743,37 @@ def test_ocr_page_produces_indexed_lines(
     assert all(line.is_handwritten is False for line in lines)
 
 
+@pytest.mark.parametrize(
+    ("first", "second", "expected"),
+    [
+        ("14/09/1988,", "ed: 14/09/1988, ref", "14/09/1988"),
+        ("14/09/1988", "14/09/1989", "14/O9/2988"),
+        ("14/19/1988", "14/19/1988", "14/O9/2988"),
+        ("12/03/2002", "12/03/2002", "14/O9/2988"),
+    ],
+)
+def test_damaged_dates_require_agreeing_local_reads(
+    fake_ocr_provider: tuple[LocalProvider, dict[str, _FakeSession]],
+    monkeypatch: pytest.MonkeyPatch,
+    first: str, second: str, expected: str,
+) -> None:
+    provider, _ = fake_ocr_provider
+    calls = []
+
+    def recognise(crops, script):
+        calls.append([crop.shape[1] for crop in crops])
+        if len(calls) == 1:
+            return [("Issued: 14/O9/2988, ref AB-42", 0.98), ("Filed: 13/03/2024", 0.99)]
+        return [(first, 0.95), (second, 0.94)]
+
+    monkeypatch.setattr(provider, "_recognise", recognise)
+    lines = provider.ocr_page(np.full((200, 400, 3), 255, dtype=np.uint8), "Latn")
+    assert len(calls) == 2
+    assert len(calls[1]) == 2 and calls[1][0] < calls[1][1] < calls[0][0]
+    assert lines[0].text == f"Issued: {expected}, ref AB-42"
+    assert lines[1].text == "Filed: 13/03/2024"
+
+
 def test_recognition_runs_batched_not_looped(
     fake_ocr_provider: tuple[LocalProvider, dict[str, _FakeSession]],
 ) -> None:

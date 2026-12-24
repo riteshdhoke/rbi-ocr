@@ -20,6 +20,20 @@ requested names. A single value is a string in the original script. Several
 distinct values for one field form a JSON array in document order, for example
 `{"email":["a@example.in","b@example.in"]}`. Requested fields with no extracted value are returned as `null`. A bounced document returns each requested field with a `null` value, for example `{"status":"bounced","fields":{"bank_name":null}}`.
 
+The service checks each OCR or model candidate before publishing it. It discards
+the entire candidate when it detects markup, script or template syntax, formula
+prefixes, suspicious control characters, or common injection patterns. These
+conservative checks can also exclude legitimate text containing characters such
+as `=` or angle brackets. The same safety checks apply to every field, including
+custom labels. Each candidate is evaluated independently of its field name and
+expected format. Remaining values keep their original text and order. If none
+remain, the requested field is `null`.
+
+Treat returned text as untrusted. Use
+[text-only rendering](https://cheatsheetseries.owasp.org/cheatsheets/Cross_Site_Scripting_Prevention_Cheat_Sheet.html),
+parameterized database queries, and
+[spreadsheet-safe export](https://owasp.org/www-community/attacks/CSV_Injection).
+
 Missing or empty lists return HTTP 422 before extraction. Resubmitting the same
 bytes and an equivalent list reuses the stored extraction. Changing the list runs
 extraction again. HTTP 409 means an extraction for the document is already running.

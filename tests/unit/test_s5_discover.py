@@ -6,9 +6,14 @@ from app.contracts.envelope import QualityVerdict
 from app.contracts.ocr import OCRLine, OCRPage, OCRTier, RawField, bbox_from_xyxy
 from app.providers.hf_api import _parse_extraction, build_extraction_prompt
 from app.settings import Settings
-from app.stages.assemble import PageAssembly, assemble_envelope
+from app.stages.assemble import (
+    PageAssembly,
+    assemble_envelope,
+    assemble_requested_values,
+)
 from app.stages.s5_discover import discover_fields
 from app.stages.s5_slm import apply_grounding_gate, build_extraction_context
+from app.stages.s5_validators import ValidatorReport
 
 
 def page(*texts):
@@ -146,6 +151,258 @@ def test_ocr_form_cells_on_same_row_have_no_field_allowlist():
     assert fields["name_of_complainant"].value == "Rajesh Sharma"
     assert fields["custom_membership"].value == "M-42"
     assert fields["custom_membership"].evidence.span.line_index == 3
+
+
+def test_numbered_table_labels_keep_their_own_values_when_requested_together_or_alone():
+    p = page("Delivery Line 1", "West Wing-", "Delivery Line 2", "Suite 42")
+    for i, line in enumerate(p.lines):
+        x, y = 10 + 240 * i, 50 - 4 * i
+        line.bbox = bbox_from_xyxy(x, y, x + 210, y + 20)
+
+    def extract(*requested):
+        return assemble_requested_values(
+            [(p, {})], requested_fields=requested, validator_report=ValidatorReport(),
+            settings=Settings(EXTRACT_ALL_FIELDS=True),
+        )
+
+    expected = {"delivery_line_1": "West Wing-", "delivery_line_2": "Suite 42"}
+    assert extract(*expected) == expected
+    assert extract(*reversed(expected)) == expected
+    assert extract("delivery_line_2") == {"delivery_line_2": "Suite 42"}
+    assert extract("delivery_line_3") == {"delivery_line_3": None}
+
+    p.lines[0].text = "Deliverv Line1"
+    assert extract(*reversed(expected)) == expected
+
+
+def test_similar_inline_labels_prefer_exact_then_unique_closest_spelling():
+    p = page("Payer Address: Oak  Payee Address: Elm", "Payee Addres: Pine")
+    fields = discover_fields([p], requested_fields=("payer_address", "payee_address"))
+    assert {name: field.value for name, field in fields.items()} == {
+        "payer_address": "Oak", "payee_address": "Elm", "payee_address_2": "Pine",
+    }
+    ambiguous = page("Paye Address: Ash")
+    assert not discover_fields([ambiguous], requested_fields=("payer_address", "payee_address"))
+
+
+def test_parenthesized_abbreviations_belong_to_labels_in_separate_table_cells():
+    # The OCR reading order interleaves the two rows.
+    p = page("Origin Location (LOC)", "Destination Location (LOC)", "North", "South")
+    for i, line in enumerate(p.lines):
+        x, y = 10 + 450 * (i // 2), 10 + 40 * (i % 2)
+        line.bbox = bbox_from_xyxy(x, y, x + 320, y + 24)
+    fields = discover_fields([p], requested_fields=("origin_location", "destination_location"))
+    assert {key: field.value for key, field in fields.items()} == {
+        "origin_location": "North", "destination_location": "South",
+    }
+    assert fields["origin_location"].evidence.span.line_index == 2
+    assert fields["destination_location"].evidence.span.line_index == 3
+
+
+def test_abbreviations_before_inline_values_preserve_ocr_offsets_and_real_parentheses():
+    p = page(
+        "Dispatch Reference (DR) AB-51  Tracking Code (TC): CD-12",
+        "Decision: (OK)",
+        "Adjustment (125)",
+        "Depot Name (DN)",
+    )
+    fields = discover_fields(
+        [p],
+        requested_fields=("dispatch_reference", "tracking_code", "decision", "adjustment", "depot_name"),
+    )
+    assert {key: field.value for key, field in fields.items()} == {
+        "dispatch_reference": "AB-51", "tracking_code": "CD-12",
+        "decision": "(OK)", "adjustment": "(125)",
+    }
+    for field in fields.values():
+        span = field.evidence.span
+        assert p.lines[span.line_index].text[span.start:span.end] == field.value
+
+
+def test_split_abbreviation_and_missing_value_do_not_shift_columns():
+    p = page("Origin Location", "(LOC)", "North", "Depot Name (DN)", "Amount (INR)", "50")
+    for i, line in enumerate(p.lines):
+        line.bbox = bbox_from_xyxy(10 + 150 * i, 20, 140 + 150 * i, 42)
+    fields = discover_fields([p], requested_fields=("origin_location", "depot_name", "amount"))
+    assert {key: field.value for key, field in fields.items()} == {
+        "origin_location": "North", "amount": "50",
+    }
+
+
+def test_requested_label_wrapped_from_prose_keeps_value_and_other_fields_on_their_lines():
+    p = page(
+        "The order provides for restitution of Principal",
+        "Settlement Amount: INR 96,398.00.  Tracking Code: REF-7",
+    )
+    fields = discover_fields([p], requested_fields=("principal_settlement_amount", "tracking_code"))
+    assert {key: field.value for key, field in fields.items()} == {
+        "principal_settlement_amount": "INR 96,398.00", "tracking_code": "REF-7",
+    }
+    for field in fields.values():
+        span = field.evidence.span
+        assert span.line_index == 1
+        assert p.lines[1].text[span.start:span.end] == field.value
+        assert field.evidence.bbox == p.lines[1].bbox
+
+
+def test_wrapped_requested_labels_can_split_at_different_words_and_use_an_adjacent_value():
+    p = page(
+        "Estimated Delivery", "Date: 2026-04-15",
+        "Collection", "Location (LOC) South Hall",
+        "Customer Reference", "Code", "AB-42",
+    )
+    fields = discover_fields(
+        [p], requested_fields=("estimated_delivery_date", "collection_location", "customer_reference_code"),
+    )
+    assert {key: field.value for key, field in fields.items()} == {
+        "estimated_delivery_date": "2026-04-15",
+        "collection_location": "South Hall",
+        "customer_reference_code": "AB-42",
+    }
+    assert fields["customer_reference_code"].evidence.span.line_index == 6
+
+
+def test_wrapped_labels_require_adjacent_lines_and_a_complete_label():
+    requested = ("estimated_delivery_date",)
+    distant = page("Estimated", "Delivery Date: 2026-04-15")
+    distant.lines[1].bbox = bbox_from_xyxy(10, 500, 900, 520)
+    assert not discover_fields([distant], requested_fields=requested)
+    for first, second in (
+        ("Actual", "Delivery Date: 2026-04-15"),
+        ("Estimated.", "Delivery Date: 2026-04-15"),
+        ("Estimated", "Delivery Date Code: 2026-04-15"),
+    ):
+        assert not discover_fields([page(first, second)], requested_fields=requested)
+
+
+def test_inline_value_stops_at_sentence_even_if_next_field_is_not_requested():
+    p = page(
+        "within Primary City: Bengaluru, State Jurisdiction: Karnataka. "
+        "The complainant operates facility Account Type: Savings"
+    )
+    for requested in (("state_jurisdiction",), ("primary_city", "state_jurisdiction", "account_type")):
+        fields = discover_fields([p], requested_fields=requested)
+        state = fields["state_jurisdiction"]
+        assert state.value == "Karnataka"
+        span = state.evidence.span
+        assert p.lines[span.line_index].text[span.start:span.end] == state.value
+        if "account_type" in requested:
+            assert fields["account_type"].value == "Savings"
+
+
+def test_wrapped_value_ends_before_the_next_label_and_keeps_both_source_spans():
+    p = page(
+        "State Jurisdiction: Karnataka. The customer operates facility Account Type: Savings",
+        "Bank Account under Account Number: 123456789012",
+    )
+    # Original photo coordinates after the deskew transform is reversed.
+    p.lines[0].bbox = [10, 10, 900, 55, 899, 75, 9, 30]
+    p.lines[1].bbox = [9, 29, 899, 74, 898, 94, 8, 49]
+    for requested in (("account_type",), ("account_type", "account_number", "state_jurisdiction")):
+        fields = discover_fields([p], requested_fields=requested)
+        field = fields["account_type"]
+        assert field.value == "Savings Bank Account"
+        assert field.evidence.span == field.evidence.spans[0]
+        assert [
+            p.lines[s.line_index].text[s.start:s.end] for s in field.evidence.spans
+        ] == ["Savings", "Bank Account"]
+        if "state_jurisdiction" in requested:
+            assert fields["state_jurisdiction"].value == "Karnataka"
+
+
+def test_wrapped_value_stops_at_an_unseparated_title_case_label():
+    p = page(
+        "The matter is subject to Dispute Resolution TAT: T+5 Standard Banking Days and statutory",
+        "limitation Statutory Notice Period: 30 Days under Ombudsman Directive Status: PENDING",
+    )
+    for requested in (("dispute_resolution_tat",), ("dispute_resolution_tat", "statutory_notice_period")):
+        result = assemble_envelope(
+            document_id="wrapped", provider_profile="cpu_node",
+            pages=[PageAssembly(page=p)], requested_fields=requested,
+        )
+        (tat,) = result.document.extracted_fields["dispute_resolution_tat"]
+        assert tat.value == "T+5 Standard Banking Days and statutory limitation"
+        assert [
+            p.lines[s.line_index].text[s.start:s.end] for s in tat.evidence.spans
+        ] == ["T+5 Standard Banking Days and statutory", "limitation"]
+        if "statutory_notice_period" in requested:
+            (notice,) = result.document.extracted_fields["statutory_notice_period"]
+            assert notice.value == "30 Days"
+
+
+def test_lowercase_continuation_respects_a_full_requested_label():
+    p = page("Service Level: Priority", "  next day Delivery Code: D-2")
+    fields = discover_fields([p], requested_fields=("service_level",))
+    assert fields["service_level"].value == "Priority next day"
+    fields = discover_fields([p], requested_fields=("service_level", "next_day_delivery_code"))
+    assert fields["service_level"].value == "Priority"
+    assert fields["next_day_delivery_code"].value == "D-2"
+
+
+def test_wrapped_text_values_require_a_nearby_continuation_in_the_same_column():
+    p = page("Delivery Method: Express", "Courier Service with Tracking Code: AB-12")
+    requested = ("delivery_method",)
+    assert discover_fields([p], requested_fields=requested)["delivery_method"].value == (
+        "Express Courier Service"
+    )
+    for bbox in (bbox_from_xyxy(10, 300, 900, 320), bbox_from_xyxy(450, 30, 900, 50)):
+        p.lines[1].bbox = bbox
+        assert discover_fields([p], requested_fields=requested)["delivery_method"].value == "Express"
+
+    for first, second in (
+        ("Express.", "Courier Service with Tracking Code: AB-12"),
+        ("Express", "Tracking Code: AB-12"),
+        ("Express", "under Tracking Code: AB-12"),
+        ("Express", "f Tracking Code: AB-12"),
+        ("Express", "Reviewed By Officer: Sam"),
+        ("Express", "Please contact your branch."),
+    ):
+        fields = discover_fields(
+            [page("Delivery Method: " + first, second)],
+            requested_fields=(*requested, "reviewed_by_officer"),
+        )
+        assert fields["delivery_method"].value == "Express"
+        assert not fields["delivery_method"].evidence.spans
+
+
+def test_sentence_boundary_preserves_multiword_values_and_internal_periods():
+    p = page(
+        "Service Region: West Bengal. Processing has started.",
+        "Reviewer: Dr. A. K. Das. She approved the request.",
+        "Reference Site: portal.example.in. Please retain this receipt.",
+        "Reported Total: INR 9,073.00. No payment is due.",
+        "Depot: North (Block C. Main Building). Delivery is pending.",
+    )
+    expected = {
+        "service_region": "West Bengal",
+        "reviewer": "Dr. A. K. Das",
+        "reference_site": "portal.example.in",
+        "reported_total": "INR 9,073.00",
+        "depot": "North (Block C. Main Building)",
+    }
+    fields = discover_fields([p], requested_fields=tuple(expected))
+    assert {key: field.value for key, field in fields.items()} == expected
+
+
+def test_long_date_labels_take_priority_over_the_first_typed_word():
+    p = page(
+        "Date of Birth: 14/09/1988, Gender: Female",
+        "Date of Registration 2024-10-13",
+        "Date of Renewal", "09/05/2025",
+        "Date: 05/04/2026",
+    )
+    fields = discover_fields(
+        [p], requested_fields=("date", "date_of_birth", "date_of_registration", "date_of_renewal"),
+    )
+    assert {key: field.value for key, field in fields.items()} == {
+        "date_of_birth": "14/09/1988",
+        "date_of_registration": "2024-10-13",
+        "date_of_renewal": "09/05/2025",
+        "date": "05/04/2026",
+    }
+    for field in fields.values():
+        span = field.evidence.span
+        assert p.lines[span.line_index].text[span.start:span.end] == field.value
 
 
 def test_case_id_excludes_trailing_prose_and_damaged_token_prefixes():

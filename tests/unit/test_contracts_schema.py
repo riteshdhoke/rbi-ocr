@@ -66,7 +66,7 @@ def test_committed_schema_matches_the_models(
 
 def test_schema_declares_its_identity(committed: dict[str, Any]) -> None:
     assert committed["title"] == "ResultEnvelope"
-    assert committed["x-schema-version"] == SCHEMA_VERSION == "1.0.0"
+    assert committed["x-schema-version"] == SCHEMA_VERSION == "2.0.0"
     assert committed["$schema"].startswith("https://json-schema.org/draft/")
     assert SCHEMA_VERSION in committed["$id"]
 
@@ -182,7 +182,7 @@ def test_schema_version_is_a_constant_in_the_published_schema(
     committed: dict[str, Any],
 ) -> None:
     node = committed["properties"]["schema_version"]
-    assert node.get("const") == "1.0.0" or node.get("enum") == ["1.0.0"]
+    assert node.get("const") == SCHEMA_VERSION or node.get("enum") == [SCHEMA_VERSION]
 
 
 def test_page_result_publishes_derived_language_summaries(

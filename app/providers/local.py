@@ -51,6 +51,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 import threading
 import time
 from collections import OrderedDict
@@ -81,6 +82,7 @@ from app.providers.base import (
     ProviderMethodNotSupported,
 )
 from app.settings import Settings
+from app.stages.s5_validators import parse_indian_date
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from numpy.typing import NDArray
@@ -115,6 +117,11 @@ __all__ = [
 ]
 
 _LOG: Final = logging.getLogger(__name__)
+
+# Lookalike letters trigger another read of the pixels, never a substitution.
+_DATE_TOKEN = re.compile(
+    r"(?<![\w/.-])[0-9OoIl]{1,4}([./-])[0-9OoIl]{1,2}\1[0-9OoIl]{2,4}(?!\w|[./-]\d)"
+)
 
 #: CUDA-family ORT execution providers, most preferred first.
 #:
@@ -1485,6 +1492,7 @@ class LocalProvider:
         order = sort_boxes_reading_order(boxes)
         crops = [crop_perspective(image, boxes[index]) for index in order]
         decoded = self._recognise(crops, script)
+        self._reread_dates(crops, script, decoded)
         # Lines that cast no script vote of their own — an account number, an
         # amount — inherit the page's dominant script rather than the head's.
         # On an English form read by the Devanagari head those are the same
@@ -1651,6 +1659,54 @@ class LocalProvider:
                 ]
             )
         return clipped
+
+    def _reread_dates(
+        self, crops: Sequence[CropImage], script: str, decoded: list[tuple[str, float]]
+    ) -> None:
+        """Recheck damaged numeric dates in one batch of narrower line crops."""
+        windows: list[CropImage] = []
+        pending: list[tuple[int, re.Match[str]]] = []
+        for index, (text, _) in enumerate(decoded):
+            for token in _DATE_TOKEN.finditer(text):
+                if not 1 <= sum(c.isalpha() for c in token[0]) <= 2:
+                    continue
+                # Character positions approximate x coordinates. Vary the
+                # context to tolerate proportional fonts and imperfect boxes.
+                crop = crops[index]
+                width = crop.shape[1]
+                pitch = width / len(text)
+                bounds = [
+                    (max(0, round((token.start() - pad) * pitch)),
+                     min(width, round((token.end() + pad) * pitch)))
+                    for pad in (1, 4)
+                ]
+                if bounds[0] == bounds[1] or any(left >= right for left, right in bounds):
+                    continue
+                pending.append((index, token))
+                windows.extend(crop[:, left:right] for left, right in bounds)
+        if not windows:
+            return
+
+        reads = self._recognise(windows, script)
+        for i, (index, token) in enumerate(pending):
+            (tight, score), (wide, other_score) = reads[2 * i : 2 * i + 2]
+            first = [m[0] for m in _DATE_TOKEN.finditer(tight)]
+            second = [m[0] for m in _DATE_TOKEN.finditer(wide)]
+            if len(first) != 1 or first != second or min(score, other_score) < 0.85:
+                continue
+            value = first[0]
+            if len(value) != len(token[0]) or not parse_indian_date(value).ok:
+                continue
+            # Reject a neighbouring date or a shifted token. Equal-length
+            # replacement preserves all offsets in the rest of the OCR line.
+            changes = sum(a != b for a, b in zip(token[0], value) if not a.isalpha())
+            if changes > 1:
+                continue
+            text, confidence = decoded[index]
+            decoded[index] = (
+                text[:token.start()] + value + text[token.end():],
+                min(confidence, score, other_score),
+            )
 
     def _recognise(
         self, crops: Sequence[CropImage], script: str

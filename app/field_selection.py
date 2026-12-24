@@ -7,6 +7,8 @@ import unicodedata
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING
 
+from app.output_safety import is_safe_text
+
 if TYPE_CHECKING:
     from app.contracts.envelope import Field
 
@@ -45,7 +47,7 @@ def _tokens(name: str) -> set[str]:
 
 
 # Version stored with results so a changed extractor does not serve stale values.
-EXTRACTION_REVISION = "requested-inline-currency-v11"
+EXTRACTION_REVISION = "requested-safe-values-v20"
 
 # Semantic aliases identify a concept, not a list of allowed output fields.
 # Unknown/custom labels continue through the normal label-word matcher.
@@ -166,10 +168,12 @@ def group_fields(
     fields: Mapping[str, Field | list[Field]],
     requested: Sequence[str],
 ) -> dict[str, list[Field]]:
-    """Group discoveries and accept numbered keys from older results."""
+    """Filter before resolving ambiguity or ranking duplicate discoveries."""
     groups: dict[str, dict[str | None, Field]] = {}
     family_names: dict[str, str] = {}
     for name, entries in fields.items():
+        if not is_safe_text(name):
+            continue
         family = canonical_field(name)
         base = occurrence_base(name)
         if name not in requested:
@@ -177,8 +181,18 @@ def group_fields(
                 name = base
             if family in _ALIASES and name not in requested:
                 name = family if family in fields else family_names.setdefault(family, name)
-        group = groups.setdefault(name, {})
         for field in entries if isinstance(entries, list) else [entries]:
+            if field.value is not None and not is_safe_text(field.value):
+                continue
+            # An unsafe advisory value must not suppress clean OCR evidence.
+            if field.normalized is not None and not is_safe_text(field.normalized):
+                field = field.model_copy(update={"normalized": None})
+            if any(
+                text is not None and not is_safe_text(text)
+                for text in (field.value_en, field.mt_engine)
+            ):
+                field = field.model_copy(update={"value_en": None, "mt_engine": None})
+            group = groups.setdefault(name, {})
             previous = group.get(field.value)
             if previous is None or (
                 field.validator_passed is True,

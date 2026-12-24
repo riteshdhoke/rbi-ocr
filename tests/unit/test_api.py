@@ -128,12 +128,12 @@ class TestUpload:
         assert versions == list(range(1, len(versions) + 1))
         assert versions
 
-    def test_a_bounced_document_returns_empty_fields(
+    def test_a_bounced_document_returns_null_fields(
         self, client: TestClient, store: JobStore
     ) -> None:
         response = upload(client, BOUNCE_DOC)
         assert response.status_code == 200
-        assert response.json() == {"status": "bounced", "fields": {}}
+        assert response.json() == {"status": "bounced", "fields": {"complainant_name": None}}
         job = stored_job(store, BOUNCE_DOC)
         assert job.status == JobStatus.BOUNCED.value
         assert store.latest_envelope(job.id).status == "bounced"
@@ -147,7 +147,7 @@ class TestUpload:
             data={"synthetic": "true", "requested_fields": "complainant name"},
         )
         assert response.status_code == 200
-        assert response.json() == {"status": "bounced", "fields": {}}
+        assert response.json() == {"status": "bounced", "fields": {"complainant_name": None}}
 
     def test_an_upload_over_the_cap_is_refused(
         self, api_settings: Settings, store: JobStore, provider: MockProvider
@@ -567,12 +567,12 @@ class TestRequestedFields:
             "fields": {"copy_to": ["Regional Office", "Head Office"]},
         }
 
-    def test_returns_only_requested_values_and_omits_missing(self, client: TestClient) -> None:
+    def test_returns_only_requested_values_and_marks_missing_null(self, client: TestClient) -> None:
         response = upload(client, requested_fields="complainant name, missing custom field")
         assert response.status_code == 200
         assert response.json() == {
             "status": "completed",
-            "fields": {"complainant_name": "4. Name of bank"},
+            "fields": {"complainant_name": "4. Name of bank", "missing_custom_field": None},
         }
 
     def test_normalized_same_list_reuses_result(self, client: TestClient, provider: MockProvider) -> None:
@@ -607,7 +607,8 @@ class TestRequestedFields:
         latest = store.latest_envelope(job.id)
         assert latest.result_version > job.latest_result_version
         assert latest.requested_fields == ("email",)
-        assert first == changed == {"status": "bounced", "fields": {}}
+        assert first == {"status": "bounced", "fields": {"mobile": None}}
+        assert changed == {"status": "bounced", "fields": {"email": None}}
 
     @pytest.mark.parametrize("fields", [None, "", " , , "])
     def test_missing_or_empty_list_is_rejected_before_extraction(
@@ -717,9 +718,7 @@ def test_bank_identifiers_exclude_dates_and_surrounding_text(
 
     response = upload(client, requested_fields="account number, ifsc code, date")
     assert response.status_code == 200
-    expected = {"ifsc_code": "IDFB0042326", "date": "20-02-2025"}
-    if account is not None:
-        expected["account_number"] = account
+    expected = {"ifsc_code": "IDFB0042326", "date": "20-02-2025", "account_number": account}
     assert response.json()["fields"] == expected
 
     result = store.latest_envelope(stored_job(store).id)
@@ -772,5 +771,47 @@ def test_compact_upload_keeps_ocr_rereads_for_requested_fields(
     }
     versions = store.results_for(stored_job(store).id)
     assert [(row.envelope["status"], row.envelope["fields"]) for row in versions] == [
-        ("running", {}), ("completed", {"case_id": "31108240133089"}),
+        ("running", {"case_id": None}), ("completed", {"case_id": "31108240133089"}),
     ]
+
+
+def test_unsafe_values_are_withheld_on_upload_storage_cache_and_polling(
+    client: TestClient, provider: MockProvider, store: JobStore,
+) -> None:
+    lines = [
+        "PanCard: <script>alert(document.cookie)</script>",
+        "PanCard: AAAAA1111AAAAA",
+        r"PanCard: \u202Egpj.exe",
+        "Name: OR1='1\"",
+        "Amount: =cmd|' /c calc'!A1",
+        'Field: {{7*7}}"',
+        "Test: Good value",
+        "Delivery Zone: West",
+        "Delivery Zone: <script>alert(1)</script>",
+        "Delivery Zone: East",
+    ]
+    template = provider.lines[0]
+    provider.lines = [
+        template.model_copy(update={
+            "text": text, "line_index": i, "confidence": 0.99,
+            "bbox": [20, 25 * i, 600, 25 * i, 600, 25 * i + 20, 20, 25 * i + 20],
+        })
+        for i, text in enumerate(lines)
+    ]
+    requested = "pancard, aadhar, Amount, Name, Field, Test, Delivery Zone"
+    expected = {
+        "status": "completed",
+        "fields": {
+            "pancard": "AAAAA1111AAAAA", "aadhar": None, "amount": None,
+            "name": None, "field": None, "test": "Good value",
+            "delivery_zone": ["West", "East"],
+        },
+    }
+    assert upload(client, requested_fields=requested).json() == expected
+    job = stored_job(store)
+    for version in store.results_for(job.id):
+        assert version.envelope["fields"] == expected["fields"]
+    calls = len(provider.calls)
+    assert upload(client, requested_fields=requested).json() == expected
+    assert len(provider.calls) == calls
+    assert client.get(f"/v1/jobs/{job.id}").json()["result"] == expected
